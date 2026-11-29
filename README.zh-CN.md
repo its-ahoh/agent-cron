@@ -50,6 +50,7 @@ agent-cron add --expires 3h --check '! gh pr checks 42 | grep -q pending' --prom
 |---|---|
 | `--in 30m` / `--at 09:00` | 一次性。不写时间 = 一分钟内 |
 | `--every 15m` / `--cron "0 9 * * 1-5"` | 循环。cron 是 5 段，本地时间 |
+| `--tz Asia/Shanghai` | `--cron` 或 `--at HH:MM` 按这个时区的钟来算，不按本机的。夏令时会跟着变 |
 | `--check "<命令>"` | 门槛。exit 0 才叫醒 agent，命令的输出一起给它。不通过就跳过，不花 token |
 | `--expires 6h` | 过期就不再查 |
 | `--max-fires N` | 循环的最多响几次 |
@@ -78,15 +79,15 @@ agent 跑完后，下一批要等下一分钟那次检查。
 | | 状态 |
 |---|---|
 | 闹钟 | `active` 排着 · `paused` 暂停 · `done` 跑完 · `expired` 过期 · `cancelled` 取消 |
-| 信 | `pending` 等着 · `paused` 扣住 · `running` 在做 · `done` 做完 · `failed` 放弃 |
+| 信 | `pending` 等着 · `paused` 扣住 · `parked` 等你回答 · `running` 在做 · `done` 做完 · `failed` 放弃 |
 | 叫醒 | `running` · `done` · `failed` 报错退出 · `lost` 崩了 · `timeout` 超时 |
 
 暂停有两种：`agent-cron pause <闹钟id>`（不再往信箱放信）和 `agent-cron pause-event <信id>`（信留在信箱，但不叫醒 agent）。
 恢复是 `resume` 和 `resume-event`。
 
-## 被叫醒的 agent 该做的三件事
+## 被叫醒的 agent 该做的四件事
 
-这三样是给 agent 用的。skill 和叫醒的 prompt 里都教了。
+这四样是给 agent 用的。skill 和叫醒的 prompt 里都教了。
 
 **1. 逐封报告结果**
 
@@ -114,7 +115,26 @@ fi
 
 账本只在 agent 真的用它时才有用。拿不准就给任务加 `--no-retry`。
 
-**3. 过会儿再来**
+**3. 自己定不了，就问人**
+
+```sh
+agent-cron event ask 12 --question "现在合并 PR 42 吗？" --option "合并" --option "等 CI"
+```
+
+这封信会被**停靠**（parked）：它离开队列，在你回答之前不会叫醒任何 agent。
+
+```sh
+agent-cron events --parked            # 哪些在等你，问的是什么
+agent-cron answer 12 --text "等 CI"   # 回到信箱；下一趟会看到你的回答
+```
+
+- 提问不算失败，也不占尝试次数。设了 `--no-retry` 的信，回答之后照样有一次真正的尝试。
+- 只有正在处理这封信的那一趟能停靠它。只有人能回答，被叫醒的那一趟不能自己答。
+- 下一趟是全新的会话。之前的每个问题和回答都会写进它的 prompt。
+- 信被停靠了不会有人告诉你，除非你加一个 `event-parked` 钩子（见下文）。
+- 停靠的信会一直等。不打算回答的，用 `agent-cron rm-event <id>` 删掉。
+
+**4. 过会儿再来**
 
 ```sh
 agent-cron followup --in 2h --name "回头看 PR" --prompt "再看一次 PR 42 的 CI"
@@ -166,11 +186,12 @@ agent-cron hook list            # 还有：hook enable|disable|rm <id>
 |---|---|
 | `event-failed` | 一封信被放弃了（次数用完，或设了 `--no-retry`）。还会重试的失败不算 |
 | `event-done` | 一封信做完了 |
+| `event-parked` | agent 停下来问你一件事。问题在 `AGENT_CRON_QUESTION` 里 |
 | `timer-expired` | 带门槛的闹钟过期了，一次都没触发 |
 
 你的命令能从环境变量拿到这些，完整细节（含每一次尝试）以 JSON 从标准输入给：
 
-`AGENT_CRON_HOOK`、`AGENT_CRON_SUMMARY`（一句人话）、`AGENT_CRON_TITLE`、`AGENT_CRON_REASON`、`AGENT_CRON_AGENT`、`AGENT_CRON_EVENT_ID`、`AGENT_CRON_TIMER_ID`、`AGENT_CRON_TRIES`。
+`AGENT_CRON_HOOK`、`AGENT_CRON_SUMMARY`（一句人话）、`AGENT_CRON_TITLE`、`AGENT_CRON_REASON`、`AGENT_CRON_AGENT`、`AGENT_CRON_EVENT_ID`、`AGENT_CRON_TIMER_ID`、`AGENT_CRON_TRIES`、`AGENT_CRON_QUESTION`。
 
 要知道的：
 
@@ -198,6 +219,10 @@ agent-cron hook list            # 还有：hook enable|disable|rm <id>
 
 **失败原因**：每封信的每一次尝试都会记下结果、原因、哪次 run、时间。
 agent 没报就出事的，服务会自己写原因（崩了、超时、退出码）。
+
+**给程序用**：加 `--json` 就输出数据，不输出文字。上表的每条命令都支持，`add` 和 `push` 也支持（输出刚建的那一条；重复的 `push` 输出 `null`）。
+时间是 1970 年以来的毫秒数。每封信带 `tries`（真正试了几次，提问不算）和 `qa`（它的问题和回答）。
+出错时仍然往 stderr 写文字，退出码是 1。
 
 ## 清理
 

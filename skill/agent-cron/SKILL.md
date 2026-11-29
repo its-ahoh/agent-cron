@@ -23,6 +23,7 @@ When — pick one. With none, it is looked at within a minute.
 - `--at 09:00` (next time the clock shows it) or `--at 2026-11-24T09:00`
 - `--every 15m` — repeating, at least `1m`
 - `--cron "0 9 * * 1-5"` — repeating, 5 fields, local time
+- `--tz Asia/Shanghai` — read `--cron` or `--at HH:MM` on that zone's clock. Use it when the user names a place or zone.
 
 Gate — optional, and the right choice for "watch for X":
 
@@ -89,6 +90,21 @@ with the event and is what the user reads later to find out what went wrong.
 Report one event before starting the next. An event you do not report gets the result of the whole run,
 so one crash or one failure would otherwise send every event in the batch back for another try.
 
+## When you are the woken agent: ask a person, when you cannot go on alone
+
+Nobody is watching the run, so a question in your reply reaches no one. If an event needs a decision that
+only the user can make, park it:
+
+```sh
+agent-cron event ask 12 --question "Merge PR 42 now, or wait for CI?" --option "merge now" --option "wait for CI"
+```
+
+Then stop work on that event, and do not report it done or failed. It wakes nobody until the user answers.
+You are then woken in a fresh session, with the question and the answer in the prompt. Asking uses up no try.
+
+Ask only when a wrong guess would be costly or cannot be undone. One clear question, with the facts the user
+needs to answer it. If the prompt already shows an answer, act on it; do not ask the same thing again.
+
 ## When you are the woken agent: do not do things twice
 
 A run can die after it changed something but before it reported back. The event is then handed to a new
@@ -124,6 +140,8 @@ agent-cron show <id>                 # one timer in full: when, gate, retry rule
 agent-cron pause <id>                # also: resume <id>, rm <id>
 agent-cron events                    # the inbox; rm-event <id> deletes one
 agent-cron events --failed           # what was given up on, with the last reason
+agent-cron events --parked           # what is waiting for the user's answer, with the question
+agent-cron answer <id> --text "..."   # give the user's answer to a parked event (only when they tell you it)
 agent-cron show-event <id>           # every try of one event, how it ended and why
 agent-cron pause-event <id>          # hold a waiting event; resume-event <id> lets it go
 agent-cron clean --older 7d          # delete finished events, timers, runs and history

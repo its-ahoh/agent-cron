@@ -134,7 +134,7 @@ Not built:
 
 ## 7. Not built yet (from the article)
 
-- Resuming an earlier session (the user replied, so continue that conversation)
+- Resuming an earlier session. A parked event (`event ask` / `answer`) does bring the person's reply back, but to a fresh session that gets the questions and answers in its prompt, not to the conversation that asked
 - A full outbox (hooks are tried once; there is no retry, pacing or delivery guarantee yet)
 - Deferred tool calls, which is the "propose and approve" flow above
 - An HTTP endpoint for webhooks (for now use `agent-cron push --source <source> --id <id>`)
@@ -143,8 +143,9 @@ Not built:
 
 ## 8. Status (2026-11-23)
 
-- Code is in this folder: `src/{store,schedule,engine,cli}.js`, `bin/`, `skill/`, `test/`. All 29 tests pass.
+- Code is in this folder: `src/{store,schedule,engine,cli}.js`, `bin/`, `skill/`, `test/`. All 34 tests pass.
 - Installed on the author's Mac: the `agent-cron` command, the launchd service `com.agent-cron.daemon`, the skill at `~/.claude/skills/agent-cron`, data in `~/.agent-cron`.
 - One agent is connected: `claude`, working in `~/.agent-cron/work`, allowed only reporting, the ledger and followup.
 - Tried with real `claude -p`: wake-ups, the gate, batching, dedupe, retry on failure, `--no-retry`, pause and resume, per-event reporting, followup, reading back failure reasons, a hook firing on a given-up event.
+- Added 2026-11-29, tested with a fake agent only: `--json` output, `--tz` for cron and clock times, parked events (`event ask`, `answer`, the `event-parked` hook).
 - Not tried on the real machine: a run killed halfway (tested with a fake agent only); behaviour after allowing file edits and other permissions.
