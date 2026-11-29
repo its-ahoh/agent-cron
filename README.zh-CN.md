@@ -151,6 +151,34 @@ agent-cron connect claude --command "claude -p --allowedTools 'Bash(agent-cron e
 - 不要用「跳过所有权限检查」的开关。
 - 循环的、带门槛的闹钟，只由人来加。
 
+## 钩子：出事了告诉我
+
+不加钩子，失败了没人告诉你。钩子就是「出了某件事，服务就跑你给的一条命令」。命令干什么你说了算：发消息、写文件、调 webhook。
+
+```sh
+agent-cron hook add --on event-failed --name "告诉我" \
+  --command 'curl -fsS -X POST -d "$AGENT_CRON_SUMMARY" https://example.com/notify'
+agent-cron hook test 1          # 马上用一条假通知跑一次
+agent-cron hook list            # 还有：hook enable|disable|rm <id>
+```
+
+| `--on` | 什么时候跑 |
+|---|---|
+| `event-failed` | 一封信被放弃了（次数用完，或设了 `--no-retry`）。还会重试的失败不算 |
+| `event-done` | 一封信做完了 |
+| `timer-expired` | 带门槛的闹钟过期了，一次都没触发 |
+
+你的命令能从环境变量拿到这些，完整细节（含每一次尝试）以 JSON 从标准输入给：
+
+`AGENT_CRON_HOOK`、`AGENT_CRON_SUMMARY`（一句人话）、`AGENT_CRON_TITLE`、`AGENT_CRON_REASON`、`AGENT_CRON_AGENT`、`AGENT_CRON_EVENT_ID`、`AGENT_CRON_TIMER_ID`、`AGENT_CRON_TRIES`。
+
+要知道的：
+
+- 钩子由后台服务跑，事情发生后一分钟内。
+- 只有人能加钩子。钩子用你的完整权限跑，所以不许 agent 加。
+- 标题和原因是 agent 写的。它们只作为环境变量和输入传给你的命令，不会成为命令的一部分。用的时候加引号（`"$AGENT_CRON_REASON"`），不要 `eval`。
+- 钩子只试一次，限时 30 秒。失败了记在 `agent-cron log` 里，正事照常进行。
+
 ## 查看
 
 | 命令 | 看什么 |
@@ -166,6 +194,7 @@ agent-cron connect claude --command "claude -p --allowedTools 'Bash(agent-cron e
 | `agent-cron show-run <id>` | 某次的 prompt 和 agent 的全部输出 |
 | `agent-cron log [-n 30]` | 流水账：触发、跳过、运行 |
 | `agent-cron action list` | 账本 |
+| `agent-cron hook list` | 你的钩子 |
 
 **失败原因**：每封信的每一次尝试都会记下结果、原因、哪次 run、时间。
 agent 没报就出事的，服务会自己写原因（崩了、超时、退出码）。

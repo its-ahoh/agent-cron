@@ -117,6 +117,27 @@ CREATE TABLE IF NOT EXISTS actions (
   PRIMARY KEY (agent, key)
 );
 
+-- Hooks: a command the user wants run when something happens (an event is given up on, ...).
+-- Only people add these. They run with the user's own permissions, like check commands.
+CREATE TABLE IF NOT EXISTS hooks (
+  id         INTEGER PRIMARY KEY,
+  on_kind    TEXT NOT NULL CHECK (on_kind IN ('event-failed','event-done','timer-expired')),
+  name       TEXT,
+  command    TEXT NOT NULL,
+  enabled    INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
+);
+
+-- Things that happened and still need to be passed to hooks. Written in the same transaction as the
+-- change itself, and handed out only by the daemon, so a hook never runs inside an agent's process.
+CREATE TABLE IF NOT EXISTS notices (
+  id         INTEGER PRIMARY KEY,
+  kind       TEXT NOT NULL,
+  payload    TEXT NOT NULL,            -- JSON
+  created_at INTEGER NOT NULL,
+  handled_at INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 `;
 
@@ -276,4 +297,38 @@ export function recordAttempt(store, { eventId, attempt, runId, outcome, reason 
   store.run(
     `INSERT OR REPLACE INTO attempts (event_id, attempt, run_id, outcome, reason, said_by, at) VALUES (?,?,?,?,?,?,?)`,
     eventId, attempt, runId, outcome, reason, saidBy, now);
+}
+
+export const HOOK_KINDS = ['event-failed', 'event-done', 'timer-expired'];
+
+function addNotice(store, kind, payload, now) {
+  store.run('INSERT INTO notices (kind, payload, created_at) VALUES (?,?,?)', kind, JSON.stringify({ hook: kind, at: now, ...payload }), now);
+}
+
+// Queue a notice for an event that has just reached its final state (done or failed).
+export function noticeForEvent(store, eventId, now = Date.now()) {
+  const e = store.get('SELECT * FROM events WHERE id = ?', eventId);
+  if (!e || !['done', 'failed'].includes(e.status)) return;
+  const attempts = store.all('SELECT attempt, run_id, outcome, reason, said_by, at FROM attempts WHERE event_id = ? ORDER BY attempt', eventId)
+    .map((a) => ({ ...a }));
+  const last = attempts.at(-1);
+  const title = e.title || `${e.source} event ${e.id}`;
+  const reason = e.status === 'failed' ? last?.reason || last?.outcome || 'no reason recorded' : null;
+  addNotice(store, e.status === 'failed' ? 'event-failed' : 'event-done', {
+    summary: e.status === 'failed'
+      ? `Gave up on "${title}" (${e.agent}) after ${e.attempts} ${e.attempts === 1 ? 'try' : 'tries'}: ${reason}`
+      : `Done: "${title}" (${e.agent})`,
+    agent: e.agent, title, reason,
+    event: { id: e.id, status: e.status, source: e.source, timer_id: e.timer_id, tries: e.attempts, prompt: e.prompt },
+    attempts,
+  }, now);
+}
+
+export function noticeForExpiredTimer(store, timer, now = Date.now()) {
+  const title = timer.name || `timer ${timer.id}`;
+  addNotice(store, 'timer-expired', {
+    summary: `Expired without ever firing: "${title}" (${timer.agent}). Its check never passed.`,
+    agent: timer.agent, title, reason: 'the check never passed before the timer expired',
+    timer: { id: timer.id, check: timer.check_cmd, skipped: timer.skip_count, prompt: timer.prompt },
+  }, now);
 }

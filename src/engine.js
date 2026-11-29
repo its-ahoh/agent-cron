@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { pushEvent, recordAttempt } from './store.js';
+import { pushEvent, recordAttempt, noticeForEvent, noticeForExpiredTimer } from './store.js';
 import { nextOccurrence } from './schedule.js';
 
 const num = (name, fallback) => Number(process.env[name]) || fallback;
@@ -13,6 +13,7 @@ export const settings = () => ({
   checkTimeoutMs: num('AGENT_CRON_CHECK_TIMEOUT_MS', 30_000),
   batchSize: 20,
   checkConcurrency: 4,
+  hookTimeoutMs: num('AGENT_CRON_HOOK_TIMEOUT_MS', 30_000),
 });
 
 export function alive(pid) {
@@ -62,8 +63,9 @@ async function processTimer(store, timer, now) {
   const label = timer.name || `timer ${timer.id}`;
 
   if (timer.expires_at && now >= timer.expires_at) {
-    store.run(`UPDATE timers SET status = 'expired' WHERE id = ? AND status = 'active'`, timer.id);
+    const { changes } = store.run(`UPDATE timers SET status = 'expired' WHERE id = ? AND status = 'active'`, timer.id);
     store.log('expire', `${label}: expired`, where);
+    if (changes && timer.fire_count === 0) noticeForExpiredTimer(store, timer, now);
     return 'expired';
   }
 
@@ -144,7 +146,8 @@ export function finishRun(store, runId, { status, exitCode = null }, now = Date.
       lost: 'the run ended without a result (it crashed or was killed) before this event was reported',
       timeout: 'the run went over its time limit and was stopped before this event was reported',
     }[status];
-    for (const e of store.all(`SELECT * FROM events WHERE run_id = ? AND status = 'running'`, runId)) {
+    const open = store.all(`SELECT * FROM events WHERE run_id = ? AND status = 'running'`, runId);
+    for (const e of open) {
       recordAttempt(store, { eventId: e.id, attempt: e.attempts, runId, outcome: status, reason, saidBy: 'run' }, now);
     }
     if (status === 'done') {
@@ -160,6 +163,7 @@ export function finishRun(store, runId, { status, exitCode = null }, now = Date.
         store.log('gave-up', `event ${e.id} (${e.title || e.source}) will not be retried: ${why}`, { agent: run.agent, timerId: e.timer_id, at: now });
       }
     }
+    for (const e of open) noticeForEvent(store, e.id, now); // only those that are now done or failed
     const tail = exitCode == null ? '' : ` (exit ${exitCode})`;
     store.log('run', `run ${runId} ${status}${tail}`, { agent: run.agent, at: now });
     return true;
@@ -178,6 +182,7 @@ export function reportEvent(store, { id, outcome, runId = null, note = null }, n
     const status = outcome === 'done' ? 'done' : e.attempts >= limit ? 'failed' : 'pending';
     store.run('UPDATE events SET status = ?, updated_at = ? WHERE id = ?', status, now, id);
     recordAttempt(store, { eventId: id, attempt: e.attempts, runId: e.run_id, outcome: outcome === 'done' ? 'done' : 'failed', reason: note, saidBy: 'agent' }, now);
+    noticeForEvent(store, id, now);
     const label = e.title || e.source;
     const tail = note ? `: ${note}` : '';
     const where = { agent: e.agent, timerId: e.timer_id, at: now };
@@ -354,11 +359,78 @@ export function dispatch(store, now = Date.now()) {
   return started;
 }
 
+// Run one hook command. The payload goes in through the environment and stdin only. It is never
+// pasted into the command text, because parts of it (titles, failure reasons) were written by an agent.
+export function runHook(hook, payload, { timeoutMs = settings().hookTimeoutMs } = {}) {
+  return new Promise((resolve) => {
+    let output = '';
+    let settled = false;
+    const finish = (ok, how) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok, how, output: output.trim().slice(0, 500) });
+    };
+    const str = (v) => (v == null ? '' : String(v));
+    const child = spawn('/bin/sh', ['-c', hook.command], {
+      cwd: os.homedir(),
+      env: {
+        ...process.env,
+        AGENT_CRON_HOOK: payload.hook,
+        AGENT_CRON_SUMMARY: str(payload.summary),
+        AGENT_CRON_AGENT: str(payload.agent),
+        AGENT_CRON_TITLE: str(payload.title),
+        AGENT_CRON_REASON: str(payload.reason),
+        AGENT_CRON_EVENT_ID: str(payload.event?.id),
+        AGENT_CRON_TIMER_ID: str(payload.timer?.id ?? payload.event?.timer_id),
+        AGENT_CRON_TRIES: str(payload.event?.tries),
+        AGENT_CRON_RUN_ID: '',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: true,
+    });
+    const timer = setTimeout(() => {
+      killGroup(child.pid);
+      finish(false, 'timeout');
+    }, timeoutMs);
+    const collect = (chunk) => { if (output.length < 2000) output += chunk; };
+    child.stdout.on('data', collect);
+    child.stderr.on('data', collect);
+    child.stdin.on('error', () => {}); // the command may not read its input
+    child.stdin.end(JSON.stringify(payload));
+    child.on('error', (err) => finish(false, err.message));
+    child.on('close', (code, signal) => finish(code === 0, signal ? `signal ${signal}` : `exit ${code}`));
+  });
+}
+
+// Step 4: hand queued notices to the hooks that asked for them. Each notice is claimed first, so it is
+// delivered at most once even if two processes tick at the same moment. A failing hook is only logged.
+export async function deliverNotices(store, now = Date.now()) {
+  const pending = store.all('SELECT * FROM notices WHERE handled_at IS NULL ORDER BY id LIMIT 50');
+  let ran = 0;
+  for (const notice of pending) {
+    if (!store.run('UPDATE notices SET handled_at = ? WHERE id = ? AND handled_at IS NULL', now, notice.id).changes) continue;
+    const hooks = store.all('SELECT * FROM hooks WHERE enabled = 1 AND on_kind = ? ORDER BY id', notice.kind);
+    if (!hooks.length) continue;
+    const payload = JSON.parse(notice.payload);
+    for (const hook of hooks) {
+      const r = await runHook(hook, payload);
+      ran++;
+      const label = hook.name || `hook ${hook.id}`;
+      store.log('hook', r.ok ? `${label} ran for ${notice.kind}: ${payload.title}` : `${label} FAILED for ${notice.kind} (${r.how})${r.output ? `: ${r.output}` : ''}`,
+        { agent: payload.agent ?? null, at: now });
+    }
+  }
+  store.run('DELETE FROM notices WHERE handled_at IS NOT NULL AND handled_at < ?', now - 7 * 86_400_000);
+  return ran;
+}
+
 export async function tick(store, { now = Date.now(), wait = false } = {}) {
   recoverRuns(store, now);
   const timers = await fireDueTimers(store, now);
   const started = dispatch(store, now);
   if (wait) await Promise.all(started.map((r) => r.done));
+  const hooks = await deliverNotices(store, now);
   store.run('DELETE FROM activity WHERE id <= (SELECT MAX(id) FROM activity) - 5000');
-  return { ...timers, runs: started.map((r) => r.id) };
+  return { ...timers, runs: started.map((r) => r.id), hooks };
 }

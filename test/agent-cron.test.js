@@ -576,3 +576,96 @@ test('tables line up when titles contain Chinese', async (t) => {
   const head = displayWidth(rows[0].slice(0, rows[0].indexOf('LAST PROBLEM')));
   assert.deepEqual(starts.slice(1), [head, head, head]);
 });
+
+// ---- Hooks: the user decides how to be told that something happened. ----
+
+test('hooks: run on give-up, done and expiry, with the details in env and on stdin', async (t) => {
+  const { dir, store } = setup(t, { command: 'cat > /dev/null; exit 1' });
+  const { spawnSync } = await import('node:child_process');
+  const cli = (env, ...args) => {
+    const r = spawnSync(process.execPath, [CLI, ...args], { env: { ...process.env, AGENT_CRON_HOME: dir, AGENT_CRON_RUN_ID: '', ...env }, encoding: 'utf8' });
+    return `${r.status}|${r.stdout}${r.stderr}`;
+  };
+  const out = (name) => path.join(dir, name);
+  const read = (name) => (fs.existsSync(out(name)) ? fs.readFileSync(out(name), 'utf8') : '');
+
+  assert.match(cli({}, 'hook', 'add', '--on', 'event-failed', '--name', 'to file',
+    '--command', `printf '%s|%s|%s|%s\\n' "$AGENT_CRON_HOOK" "$AGENT_CRON_EVENT_ID" "$AGENT_CRON_TRIES" "$AGENT_CRON_REASON" >> "${out('failed.txt')}"; cat > "${out('failed.json')}"`), /^0\|Added hook 1/);
+  cli({}, 'hook', 'add', '--on', 'event-done', '--command', `echo "$AGENT_CRON_TITLE" >> "${out('done.txt')}"`);
+  cli({}, 'hook', 'add', '--on', 'timer-expired', '--command', `echo "$AGENT_CRON_SUMMARY" >> "${out('expired.txt')}"`);
+  assert.match(cli({}, 'hook', 'add', '--on', 'nonsense', '--command', 'true'), /^1\|.*--on must be one of/s);
+  assert.match(cli({}, 'hook', 'add', '--on', 'event-failed'), /--command "<shell cmd>" is required/);
+  assert.match(cli({}, 'hook', 'add', '--on', 'event-failed', '--preset', 'macos'), /Unknown option/);
+  assert.match(cli({ AGENT_CRON_RUN_ID: '1' }, 'hook', 'add', '--on', 'event-failed', '--command', 'true'), /^1\|.*only be added by a person/s, 'a woken agent cannot add one');
+  assert.match(cli({}, 'hook', 'list'), /event-failed +yes +to file/);
+
+  // A retry does not notify; giving up does, once.
+  const now = Date.now();
+  pushEvent(store, { agent: 'bot', title: 'merge PR 42', prompt: 'merge it', maxAttempts: 2 });
+  let r = await tick(store, { now, wait: true });
+  assert.equal(r.hooks, 0, 'will be retried, so no notice yet');
+  assert.equal(read('failed.txt'), '');
+  r = await tick(store, { now: now + MIN, wait: true });
+  assert.equal(r.hooks, 1);
+  assert.equal(read('failed.txt'), 'event-failed|1|2|the run exited with code 1 and the agent did not report on this event\n');
+  const json = JSON.parse(read('failed.json'));
+  assert.equal(json.summary, 'Gave up on "merge PR 42" (bot) after 2 tries: the run exited with code 1 and the agent did not report on this event');
+  assert.deepEqual([json.event.id, json.event.status, json.attempts.length, json.agent], [1, 'failed', 2, 'bot']);
+  assert.equal((await tick(store, { now: now + 2 * MIN, wait: true })).hooks, 0, 'told once, not every minute');
+  assert.equal(read('failed.txt').split('\n').length, 2);
+  assert.equal(read('done.txt'), '');
+
+  // Done, and a gated timer that expires without ever firing.
+  connectAgent(store, { name: 'bot', command: 'cat > /dev/null' });
+  pushEvent(store, { agent: 'bot', title: 'easy one', prompt: 'x' });
+  addTimer(store, { agent: 'bot', name: 'wait for CI', prompt: 'x', check: 'false', nextDueAt: now, expiresAt: now + 4 * MIN }, now);
+  await tick(store, { now: now + 3 * MIN, wait: true });
+  assert.equal(read('done.txt'), 'easy one\n');
+  await tick(store, { now: now + 5 * MIN, wait: true });
+  assert.match(read('expired.txt'), /^Expired without ever firing: "wait for CI" \(bot\)/);
+
+  // Disable and remove.
+  cli({}, 'hook', 'disable', '2');
+  pushEvent(store, { agent: 'bot', title: 'quiet one', prompt: 'x' });
+  await tick(store, { now: now + 6 * MIN, wait: true });
+  assert.equal(read('done.txt'), 'easy one\n', 'a disabled hook stays quiet');
+  assert.match(cli({}, 'hook', 'rm', '2'), /Hook 2 deleted/);
+  assert.match(cli({}, 'hook', 'test', '1'), /^0\|Hook 1 ran fine/);
+  assert.match(read('failed.txt'), /event-failed\|0\|2\|this is only a test/);
+});
+
+test('hooks: an agent-reported failure notifies too, and the reason cannot inject commands', async (t) => {
+  const { dir, store } = setup(t);
+  const ac = `AGENT_CRON_HOME="${dir}" "${process.execPath}" "${CLI}"`;
+  const marker = path.join(dir, 'INJECTED');
+  const nasty = `$(touch ${marker}); \`touch ${marker}\`; "; touch ${marker} #`;
+  fs.writeFileSync(path.join(dir, 'note.txt'), nasty);
+  connectAgent(store, { name: 'bot', cwd: dir, command: `cat > /dev/null; ${ac} event fail 1 --note "$(cat "${dir}/note.txt")"` });
+  store.run('INSERT INTO hooks (on_kind, command, created_at) VALUES (?,?,?)', 'event-failed',
+    `echo "$AGENT_CRON_REASON" > "${dir}/reason.txt"; echo "$AGENT_CRON_SUMMARY" > /dev/null`, Date.now());
+  pushEvent(store, { agent: 'bot', title: 'risky', prompt: 'x', maxAttempts: 1 });
+
+  const first = await tick(store, { wait: true });
+  assert.equal(first.hooks, 1, 'reported from inside the agent process, delivered by the tick');
+  assert.equal(fs.readFileSync(path.join(dir, 'reason.txt'), 'utf8').trim(), nasty, 'passed through word for word');
+  assert.ok(!fs.existsSync(marker), 'and never executed');
+});
+
+test('hooks: a broken or hanging hook is logged and does not stop the work', async (t) => {
+  const { dir, store } = setup(t);
+  process.env.AGENT_CRON_HOOK_TIMEOUT_MS = '300';
+  t.after(() => { delete process.env.AGENT_CRON_HOOK_TIMEOUT_MS; });
+  const add = (cmd) => store.run('INSERT INTO hooks (on_kind, command, created_at) VALUES (?,?,?)', 'event-done', cmd, Date.now());
+  add('echo boom >&2; exit 9');
+  add('sleep 30');
+  add(`touch "${dir}/third-ran"`);
+  pushEvent(store, { agent: 'bot', prompt: 'x' });
+  const r = await tick(store, { wait: true });
+  assert.equal(r.hooks, 3);
+  assert.equal(store.get('SELECT status FROM events').status, 'done');
+  assert.ok(fs.existsSync(path.join(dir, 'third-ran')), 'later hooks still run');
+  const log = store.all(`SELECT message FROM activity WHERE kind = 'hook' ORDER BY id`).map((a) => a.message);
+  assert.match(log[0], /hook 1 FAILED for event-done \(exit 9\): boom/);
+  assert.match(log[1], /hook 2 FAILED for event-done \(timeout\)/);
+  assert.match(log[2], /hook 3 ran for event-done/);
+});

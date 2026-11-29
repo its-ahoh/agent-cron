@@ -151,6 +151,34 @@ Rules:
 - Do not use the switch that skips all permission checks.
 - Repeating and gated timers are added by people only.
 
+## Hooks: get told when something happens
+
+Nothing tells you about a failure unless you add a hook. A hook is a command of yours that the service runs when something happens. What the command does is up to you: send a message, write a file, call a webhook.
+
+```sh
+agent-cron hook add --on event-failed --name "tell me" \
+  --command 'curl -fsS -X POST -d "$AGENT_CRON_SUMMARY" https://example.com/notify'
+agent-cron hook test 1          # run it now with a made-up notice
+agent-cron hook list            # also: hook enable|disable|rm <id>
+```
+
+| `--on` | Runs when |
+|---|---|
+| `event-failed` | An event was given up on (tries used up, or `--no-retry`). A failure that will be retried does not count |
+| `event-done` | An event finished |
+| `timer-expired` | A gated timer ran out without ever firing |
+
+Your command gets these in its environment, and the full details (including every try) as JSON on stdin:
+
+`AGENT_CRON_HOOK`, `AGENT_CRON_SUMMARY` (one readable line), `AGENT_CRON_TITLE`, `AGENT_CRON_REASON`, `AGENT_CRON_AGENT`, `AGENT_CRON_EVENT_ID`, `AGENT_CRON_TIMER_ID`, `AGENT_CRON_TRIES`.
+
+Good to know:
+
+- Hooks are run by the background service, within a minute of the thing happening.
+- Only people can add hooks. A hook runs with your full permissions, so agents are not allowed to.
+- Titles and reasons are written by agents. They reach your command only as environment values and stdin, never as part of the command. Keep them in quotes (`"$AGENT_CRON_REASON"`) and do not `eval` them.
+- A hook is tried once and limited to 30 seconds. If it fails, that is written to `agent-cron log` and the work carries on.
+
 ## Look at things
 
 | Command | Shows |
@@ -166,6 +194,7 @@ Rules:
 | `agent-cron show-run <id>` | The prompt and the agent's full output for one wake-up |
 | `agent-cron log [-n 30]` | Activity log: fires, skips, runs |
 | `agent-cron action list` | The ledger |
+| `agent-cron hook list` | Your hooks |
 
 **Failure reasons**: every try of every event is recorded with its result, reason, run and time.
 When an agent fails without reporting, the service writes the reason itself (crashed, timed out, exit code).

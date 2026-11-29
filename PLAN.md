@@ -38,6 +38,8 @@ push / webhook ────▶ [events inbox] ──▶ agent command (claude -p
 | `runs` | One row per wake-up. The row in `running` is the lock | Worker |
 | `attempts` | The result and reason of every try of every event | — |
 | `actions` | The ledger: actions that must not be repeated | — |
+| `hooks` | Commands of the user's to run when something happens | — |
+| `notices` | Things that happened and still have to be passed to hooks | Outbox (a small part of it) |
 | `activity` | Activity log | — |
 
 The daemon is what the article calls the Scheduler.
@@ -100,6 +102,7 @@ Built:
 - An agent can schedule itself only through `followup`: one-off, self only, no check, capped in number. The limits live in the service and do not rely on the agent behaving.
 - Repeating and gated timers are added by people only, because a check command is run by the service with the person's full permissions.
 - The result and reason of every try are kept, so a person can look back.
+- Hooks tell a person when an event is given up on, finishes, or a gated timer expires. How to be told is the person's own command. Notices are queued in the same transaction as the change and handed out only by the daemon, so a hook never runs inside an agent's process, and only people can add hooks.
 
 Not built:
 
@@ -132,7 +135,7 @@ Not built:
 ## 7. Not built yet (from the article)
 
 - Resuming an earlier session (the user replied, so continue that conversation)
-- Outbox (queueing outgoing messages, keeping the noise down)
+- A full outbox (hooks are tried once; there is no retry, pacing or delivery guarantee yet)
 - Deferred tool calls, which is the "propose and approve" flow above
 - An HTTP endpoint for webhooks (for now use `agent-cron push --source <source> --id <id>`)
 - Memory file conventions, dreaming
@@ -140,8 +143,8 @@ Not built:
 
 ## 8. Status (2026-11-23)
 
-- Code is in this folder: `src/{store,schedule,engine,cli}.js`, `bin/`, `skill/`, `test/`. All 26 tests pass.
+- Code is in this folder: `src/{store,schedule,engine,cli}.js`, `bin/`, `skill/`, `test/`. All 29 tests pass.
 - Installed on the author's Mac: the `agent-cron` command, the launchd service `com.agent-cron.daemon`, the skill at `~/.claude/skills/agent-cron`, data in `~/.agent-cron`.
 - One agent is connected: `claude`, working in `~/.agent-cron/work`, allowed only reporting, the ledger and followup.
-- Tried with real `claude -p`: wake-ups, the gate, batching, dedupe, retry on failure, `--no-retry`, pause and resume, per-event reporting, followup, reading back failure reasons.
+- Tried with real `claude -p`: wake-ups, the gate, batching, dedupe, retry on failure, `--no-retry`, pause and resume, per-event reporting, followup, reading back failure reasons, a hook firing on a given-up event.
 - Not tried on the real machine: a run killed halfway (tested with a fake agent only); behaviour after allowing file edits and other permissions.

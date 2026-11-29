@@ -6,8 +6,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { openStore, connectAgent, addTimer, pushEvent, beginAction, finishAction, addFollowup } from './store.js';
-import { tick, alive, reportEvent } from './engine.js';
+import { openStore, connectAgent, addTimer, pushEvent, beginAction, finishAction, addFollowup, HOOK_KINDS } from './store.js';
+import { tick, alive, reportEvent, runHook } from './engine.js';
 import { parseDuration, parseAt, parseCron, nextCron, describeSchedule, formatTime } from './schedule.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -55,6 +55,17 @@ Events
   show-run <id>               prompt and output of one wake-up
   log [-n 30]                 fires, skips and runs
   tick                        do one check now and wait for the agents to finish
+
+Hooks (tell me when something happens; you decide how)
+  hook add --on <kind> --command "<shell cmd>" [--name <title>]
+                              kinds: event-failed (an event was given up on), event-done,
+                              timer-expired (a gated timer ran out without ever firing)
+                              the command gets AGENT_CRON_SUMMARY, AGENT_CRON_TITLE, AGENT_CRON_REASON,
+                              AGENT_CRON_AGENT, AGENT_CRON_EVENT_ID, AGENT_CRON_TIMER_ID, AGENT_CRON_TRIES,
+                              AGENT_CRON_HOOK in its environment, and the full details as JSON on stdin
+  hook list
+  hook test <id>              run it now with a made-up notice, to see that it works
+  hook enable|disable|rm <id>
 
 Follow-up (for agents: the safe way for a woken run to come back later)
   followup --prompt "<what to do then>" (--in 2h | --at 09:00) [--name <title>]
@@ -124,6 +135,22 @@ function resolveAgent(store, given) {
   if (connected.length === 1) return connected[0].name;
   if (!connected.length) throw new Error('no agent is connected. Run: agent-cron connect claude');
   throw new Error(`several agents are connected (${connected.map((a) => a.name).join(', ')}). Pick one with --agent`);
+}
+
+function sampleNotice(kind) {
+  const base = { hook: kind, at: Date.now(), agent: 'claude', title: 'hook test' };
+  if (kind === 'timer-expired') {
+    return { ...base, summary: 'Test notice: expired without ever firing: "hook test" (claude).', reason: 'the check never passed before the timer expired',
+      timer: { id: 0, check: 'false', skipped: 3, prompt: 'This is a test.' } };
+  }
+  const failed = kind === 'event-failed';
+  return {
+    ...base,
+    summary: failed ? 'Test notice: gave up on "hook test" (claude) after 2 tries: this is only a test' : 'Test notice: done: "hook test" (claude)',
+    reason: failed ? 'this is only a test' : null,
+    event: { id: 0, status: failed ? 'failed' : 'done', source: 'test', timer_id: null, tries: failed ? 2 : 1, prompt: 'This is a test.' },
+    attempts: [],
+  };
 }
 
 const defaultAttempts = () => Number(process.env.AGENT_CRON_MAX_ATTEMPTS) || 3;
@@ -355,6 +382,7 @@ const commands = {
     console.log(`Events paused:    ${count(`SELECT COUNT(*) n FROM events WHERE status = 'paused'`)}`);
     const failed = count(`SELECT COUNT(*) n FROM events WHERE status = 'failed'`);
     console.log(`Events failed:    ${failed}${failed ? '   <- gave up on these. See why: agent-cron events --failed' : ''}`);
+    console.log(`Hooks:            ${count('SELECT COUNT(*) n FROM hooks WHERE enabled = 1')}${count('SELECT COUNT(*) n FROM hooks WHERE enabled = 1') ? '' : '   (none: nothing tells you when an event fails. See: agent-cron help)'}`);
     console.log(`Runs in progress: ${count(`SELECT COUNT(*) n FROM runs WHERE status = 'running'`)}`);
     console.log(`Data: ${store.dir}`);
   },
@@ -384,6 +412,43 @@ const commands = {
         `If it happened: agent-cron action done ${key}\nIf it did not: agent-cron action begin ${key} --force`);
       process.exitCode = 11;
     }
+  },
+
+  async hook(store, argv) {
+    const { values: v, positionals: [verb, id] } = parse(argv, { on: str, command: str, name: str });
+    if (verb === 'list' || !verb) {
+      return table(store.all('SELECT * FROM hooks ORDER BY id'), [
+        ['ID', (h) => h.id], ['ON', (h) => h.on_kind], ['ENABLED', (h) => (h.enabled ? 'yes' : 'no')],
+        ['NAME', (h) => h.name], ['COMMAND', (h) => clip(h.command, 70)],
+      ]);
+    }
+    if (verb === 'add') {
+      // A hook runs with the user's full permissions, so a woken agent must never be able to add one.
+      if (process.env.AGENT_CRON_RUN_ID) throw new Error('hooks can only be added by a person, not from inside a woken run');
+      if (!HOOK_KINDS.includes(v.on)) throw new Error(`--on must be one of: ${HOOK_KINDS.join(', ')}`);
+      const command = v.command ?? '';
+      if (!command.trim()) throw new Error('--command "<shell cmd>" is required: it is what runs when this happens');
+      const { lastInsertRowid } = store.run('INSERT INTO hooks (on_kind, name, command, created_at) VALUES (?,?,?,?)',
+        v.on, v.name ?? null, command, Date.now());
+      console.log(`Added hook ${lastInsertRowid}: runs when ${v.on}. Try it: agent-cron hook test ${lastInsertRowid}`);
+      if (!daemonPid(store)) console.log('Warning: the daemon is not running, and it is the daemon that runs hooks.');
+      return;
+    }
+    const hook = store.get('SELECT * FROM hooks WHERE id = ?', Number(id));
+    if (!['test', 'rm', 'enable', 'disable'].includes(verb)) throw new Error('usage: agent-cron hook add|list|test|enable|disable|rm');
+    if (!hook) throw new Error(`no hook ${id ?? ''}`.trim());
+    if (verb === 'rm') {
+      store.run('DELETE FROM hooks WHERE id = ?', hook.id);
+      return console.log(`Hook ${hook.id} deleted.`);
+    }
+    if (verb === 'enable' || verb === 'disable') {
+      store.run('UPDATE hooks SET enabled = ? WHERE id = ?', verb === 'enable' ? 1 : 0, hook.id);
+      return console.log(`Hook ${hook.id} is now ${verb}d.`);
+    }
+    const r = await runHook(hook, sampleNotice(hook.on_kind));
+    console.log(r.ok ? `Hook ${hook.id} ran fine (${r.how}).` : `Hook ${hook.id} FAILED (${r.how}).`);
+    if (r.output) console.log(`Its output:\n${r.output.replace(/^/gm, '  ')}`);
+    if (!r.ok) process.exitCode = 1;
   },
 
   followup(store, argv) {
@@ -479,7 +544,7 @@ const commands = {
     const hold = setInterval(() => {}, 1000);
     let r;
     try { r = await tick(store, { wait: true }); } finally { clearInterval(hold); }
-    console.log(`fired ${r.fired}, skipped ${r.skipped}, expired ${r.expired}, runs started: ${r.runs.join(', ') || 'none'}`);
+    console.log(`fired ${r.fired}, skipped ${r.skipped}, expired ${r.expired}, runs started: ${r.runs.join(', ') || 'none'}, hooks run: ${r.hooks}`);
   },
 
   daemon(store) {
@@ -497,8 +562,8 @@ const commands = {
       try {
         const r = await tick(store);
         store.setMeta('last_tick', Date.now());
-        if (r.fired || r.skipped || r.expired || r.runs.length) {
-          say(`fired ${r.fired}, skipped ${r.skipped}, expired ${r.expired}, runs started: ${r.runs.join(', ') || 'none'}`);
+        if (r.fired || r.skipped || r.expired || r.runs.length || r.hooks) {
+          say(`fired ${r.fired}, skipped ${r.skipped}, expired ${r.expired}, runs started: ${r.runs.join(', ') || 'none'}, hooks run: ${r.hooks}`);
         }
       } catch (err) {
         say(`tick failed: ${err.message}`);
