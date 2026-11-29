@@ -1,4 +1,4 @@
-# agentCron design
+# agent-cron design
 
 Reference article: <https://claude.com/resources/articles/building-always-on-agents>
 
