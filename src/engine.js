@@ -195,6 +195,8 @@ export function reportEvent(store, { id, outcome, runId = null, note = null }, n
   });
 }
 
+const ASK_LIMITS = { question: 2000, options: 10, option: 200 };
+
 // An agent cannot go on without a person's decision. The event is parked: it leaves the queue, keeps
 // the question, and wakes nobody until a person answers. Asking is not a failure and uses up no try.
 export function askEvent(store, { id, runId = null, question, options = [] }, now = Date.now()) {
@@ -204,6 +206,11 @@ export function askEvent(store, { id, runId = null, question, options = [] }, no
     if (e.status !== 'running') return { ok: false, reason: `it is ${e.status}, not being worked on` };
     if (!runId || e.run_id !== runId) return { ok: false, reason: `only the run working on it (run ${e.run_id}) can ask` };
     if (!question?.trim()) return { ok: false, reason: 'no question given' };
+    // The question is written by an agent and is handed to hooks through the environment, so keep it small.
+    if (question.length > ASK_LIMITS.question) return { ok: false, reason: `the question is too long (limit ${ASK_LIMITS.question} characters)` };
+    if (options.length > ASK_LIMITS.options || options.some((o) => !o.trim() || o.length > ASK_LIMITS.option)) {
+      return { ok: false, reason: `give at most ${ASK_LIMITS.options} choices, each 1 to ${ASK_LIMITS.option} characters` };
+    }
     const qa = [...readQa(e), { question: question.trim(), options, asked_at: now, run_id: runId, answer: null, answered_at: null }];
     store.run(`UPDATE events SET status = 'parked', asks = asks + 1, qa = ?, updated_at = ? WHERE id = ?`, JSON.stringify(qa), now, id);
     recordAttempt(store, { eventId: id, attempt: e.attempts, runId, outcome: 'asked', reason: question.trim(), saidBy: 'agent' }, now);

@@ -132,6 +132,7 @@ agent-cron answer 12 --text "wait for CI"  # back to the inbox; the next run is 
 - Only the run working on an event can park it. Only a person can answer; a woken run cannot answer itself.
 - The next run is a fresh session. It gets every earlier question and answer in its prompt.
 - Nothing tells you about a parked event unless you add an `event-parked` hook (see below).
+- A question is at most 2000 characters, with at most 10 choices.
 - A parked event waits for ever. Delete one you will not answer with `agent-cron rm-event <id>`.
 
 **4. Come back later**

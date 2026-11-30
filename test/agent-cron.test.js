@@ -816,6 +816,9 @@ test('only the run working on an event can park it, and a failure after the answ
   store.run(`UPDATE events SET status = 'running', attempts = 1, run_id = 1`);
   assert.match(cli({ AGENT_CRON_RUN_ID: '2' }, 'event', 'ask', '1', '--question', 'q?').out, /only the run working on it/);
   assert.match(cli({}, 'event', 'ask', '1', '--question', 'q?').out, /only the run working on it/, 'not from outside a run either');
+  assert.match(askEvent(store, { id: 1, runId: 1, question: 'q'.repeat(2001) }).reason, /too long/);
+  assert.match(askEvent(store, { id: 1, runId: 1, question: 'q?', options: Array(11).fill('a') }).reason, /at most 10 choices/);
+  assert.match(askEvent(store, { id: 1, runId: 1, question: 'q?', options: [' '] }).reason, /at most 10 choices/);
   assert.equal(askEvent(store, { id: 1, runId: 1, question: 'q?' }).ok, true);
   store.run(`UPDATE runs SET status = 'done' WHERE id = 1`);
   assert.equal(answerEvent(store, { id: 1, answer: 'go' }).ok, true);
