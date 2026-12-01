@@ -31,6 +31,7 @@ agent-cron service install     # macOS：开机自启，挂了自己重启
 agent-cron skill install       # skill 装到 ~/.claude/skills/agent-cron
 ```
 
+- 从 npm 装，代替前三行：`npm install -g @ahoh.tech/agent-cron`。命令还是 `agent-cron`。
 - 别的 agent：`agent-cron connect codex`，或 `agent-cron connect 名字 --command "<从 stdin 读 prompt 的命令>"`。
 - 给 agent 指定干活的文件夹和时限：`--cwd <目录>`、`--timeout 30m`。
 - 别的 agent 的 skill 目录：`agent-cron skill install --dir <目录>`。
@@ -251,10 +252,11 @@ agent 没报就出事的，服务会自己写原因（崩了、超时、退出�
 ## 当库用
 
 一个程序可以把闹钟存在 agent-cron 里，活自己干，不用后台服务，也不用命令。
+安装：`npm install @ahoh.tech/agent-cron`。
 它要有自己的数据目录，还要有一行 agent 来拥有这些闹钟。
 
 ```js
-import { openStore, connectAgent, addTimer, cancelTimer, listTimers, nextCron, fireDueTimers, takeEvents } from 'agent-cron';
+import { openStore, connectAgent, addTimer, cancelTimer, listTimers, nextCron, fireDueTimers, takeEvents } from '@ahoh.tech/agent-cron';
 
 const store = openStore('/path/to/my-app/agent-cron');
 connectAgent(store, { name: 'my-app', command: 'true' });   // 这条命令永远不会跑
@@ -277,7 +279,7 @@ setInterval(async () => {
 - 用 `store.tx(() => { ... })` 把几步改动包在一起，两个进程就不会加出两个一样的闹钟。
 - `cleanFinished(store, { before })` 删掉旧的已完成记录。隔一阵调一次。
 - `store.setMeta(key, value)` 和 `store.getMeta(key)` 存程序自己的小记录，比如心跳，让它的几个进程知道谁还活着。key 用程序名开头。
-- `require('agent-cron')` 也行（Node 22.13 及以上）。自带类型。
+- `require('@ahoh.tech/agent-cron')` 也行（Node 22.13 及以上）。自带类型。
 
 ## 测试
 

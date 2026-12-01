@@ -1,5 +1,5 @@
 {
-  "name": "agent-cron",
+  "name": "@ahoh.tech/agent-cron",
   "version": "0.2.0",
   "description": "Always-on wake-up service shared by AI agents: timers + event inbox + a scheduler that checks every minute.",
   "keywords": [
@@ -46,5 +46,8 @@
   "scripts": {
     "test": "node --test"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
 }

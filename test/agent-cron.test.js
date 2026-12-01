@@ -830,7 +830,7 @@ test('only the run working on an event can park it, and a failure after the answ
 // ---- Library use: a host program keeps timers here and does the work itself. ----
 
 test('library: a host program takes its due events itself, once, with no command started', async (t) => {
-  const lib = await import('agent-cron');
+  const lib = await import('@ahoh.tech/agent-cron');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cron-lib-'));
   const store = lib.openStore(dir);
   const second = lib.openStore(dir); // another process of the same host program
