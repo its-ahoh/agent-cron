@@ -483,3 +483,45 @@ export async function tick(store, { now = Date.now(), wait = false } = {}) {
   store.run('DELETE FROM activity WHERE id <= (SELECT MAX(id) FROM activity) - 5000');
   return { ...timers, runs: started.map((r) => r.id), hooks };
 }
+
+// ---- For a program that uses agent-cron as a library and does the work itself. ----
+
+// Hand the waiting events of one agent to the calling program and close them. Use this in place of
+// dispatch() when no command should be started: the caller is the worker. Each event is handed out
+// once, even when several processes ask at the same moment. A timer event also carries `due_at`,
+// the time it was meant to fire, so the caller can tell a late one from a fresh one.
+export function takeEvents(store, agent, now = Date.now()) {
+  return store.tx(() => {
+    const events = store.all(`SELECT * FROM events WHERE agent = ? AND status = 'pending' ORDER BY id LIMIT ?`, agent, settings().batchSize);
+    for (const e of events) {
+      store.run(`UPDATE events SET status = 'done', attempts = attempts + 1, updated_at = ? WHERE id = ?`, now, e.id);
+      recordAttempt(store, { eventId: e.id, attempt: e.attempts + 1, runId: null, outcome: 'done', reason: 'taken by the host program', saidBy: 'run' }, now);
+      store.log('event', `event ${e.id} (${e.title || e.source}) taken by the host program`, { agent, timerId: e.timer_id, at: now });
+    }
+    return events.map((e) => ({
+      ...e, status: 'done', attempts: e.attempts + 1,
+      due_at: e.source === 'timer' ? Number(e.source_id.split(':')[1]) || null : null,
+    }));
+  });
+}
+
+// Delete finished things older than `before`: done events (failed ones too with `failed`), timers
+// that are done, expired or cancelled, runs nothing points at any more, and history. Waiting work
+// is never touched. Returns the counts and the ids of the deleted runs, whose files the caller removes.
+export function cleanFinished(store, { before = Date.now(), failed = false } = {}) {
+  const statuses = failed ? `'done','failed'` : `'done'`;
+  return store.tx(() => {
+    const events = store.run(`DELETE FROM events WHERE status IN (${statuses}) AND updated_at <= ?`, before).changes;
+    const timers = store.run(
+      `DELETE FROM timers WHERE status IN ('done','expired','cancelled') AND COALESCE(last_checked_at, created_at) <= ?
+         AND NOT EXISTS (SELECT 1 FROM events e WHERE e.timer_id = timers.id)`, before).changes;
+    // Keep any run that an event still on record went through, so its log can still be read.
+    const runIds = store.all(
+      `SELECT id FROM runs WHERE status != 'running' AND COALESCE(ended_at, started_at) <= ?
+         AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = runs.id)
+         AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = runs.id)`, before).map((r) => r.id);
+    for (const id of runIds) store.run('DELETE FROM runs WHERE id = ?', id);
+    const history = store.run('DELETE FROM activity WHERE at <= ?', before).changes;
+    return { events, timers, runs: runIds.length, history, runIds };
+  });
+}
