@@ -31,6 +31,7 @@ agent-cron service install     # macOS: start at login, restart if it dies
 agent-cron skill install       # copies the skill to ~/.claude/skills/agent-cron
 ```
 
+- From npm, in place of the first three lines: `npm install -g @ahoh.tech/agent-cron`. The command is still `agent-cron`.
 - Other agents: `agent-cron connect codex`, or `agent-cron connect <name> --command "<a command that reads a prompt on stdin>"`.
 - Give an agent a working folder and a time limit: `--cwd <dir>`, `--timeout 30m`.
 - Skill folder of another agent: `agent-cron skill install --dir <dir>`.
@@ -253,10 +254,11 @@ Errors still go to stderr as text, with exit code 1.
 ## Use it as a library
 
 A program can keep its timers in agent-cron and do the work itself, with no service and no command.
+Install it with `npm install @ahoh.tech/agent-cron`.
 It needs its own data folder, and one agent row to own the timers.
 
 ```js
-import { openStore, connectAgent, addTimer, cancelTimer, listTimers, nextCron, fireDueTimers, takeEvents } from 'agent-cron';
+import { openStore, connectAgent, addTimer, cancelTimer, listTimers, nextCron, fireDueTimers, takeEvents } from '@ahoh.tech/agent-cron';
 
 const store = openStore('/path/to/my-app/agent-cron');
 connectAgent(store, { name: 'my-app', command: 'true' });   // the command is never run
@@ -279,7 +281,7 @@ setInterval(async () => {
 - Group changes with `store.tx(() => { ... })` so two processes cannot both add the same timer.
 - `cleanFinished(store, { before })` deletes old finished rows. Call it now and then.
 - `store.setMeta(key, value)` and `store.getMeta(key)` hold small notes of the program's own, such as a heartbeat that tells its processes which of them is alive. Pick keys that start with the program's name.
-- `require('agent-cron')` works too (Node 22.13 or later). Types are included.
+- `require('@ahoh.tech/agent-cron')` works too (Node 22.13 or later). Types are included.
 
 ## Tests
 
