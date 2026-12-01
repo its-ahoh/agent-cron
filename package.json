@@ -2,6 +2,23 @@
   "name": "agent-cron",
   "version": "0.2.0",
   "description": "Always-on wake-up service shared by AI agents: timers + event inbox + a scheduler that checks every minute.",
+  "keywords": [
+    "agent",
+    "ai",
+    "cron",
+    "scheduler",
+    "timer",
+    "claude",
+    "codex"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/its-ahoh/agent-cron.git"
+  },
+  "homepage": "https://github.com/its-ahoh/agent-cron#readme",
+  "bugs": {
+    "url": "https://github.com/its-ahoh/agent-cron/issues"
+  },
   "type": "module",
   "main": "./src/index.js",
   "types": "./src/index.d.ts",
