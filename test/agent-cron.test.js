@@ -362,6 +362,10 @@ test('an old database is upgraded to allow paused events without losing rows', a
     INSERT INTO events SELECT id, agent, source, source_id, timer_id, title, prompt, context, status, attempts, run_id, created_at, updated_at FROM e2;
     DROP TABLE e2; ALTER TABLE events ADD COLUMN max_attempts INTEGER; UPDATE events SET max_attempts = 4;`);
   assert.throws(() => store.run(`UPDATE events SET status = 'paused'`), /CHECK/);
+  // Rows in the tables that are rebuilt along with it must survive too.
+  store.db.exec('PRAGMA foreign_keys = OFF'); // the hand-made table above left attempts pointing at a dropped one
+  store.run(`INSERT INTO attempts (event_id, attempt, run_id, outcome, reason, said_by, at) VALUES (1, 1, 7, 'failed', 'boom', 'run', 1)`);
+  store.run(`INSERT INTO hooks (on_kind, name, command, created_at) VALUES ('event-failed', 'mine', 'true', 1)`);
   store.close();
 
   store = openStore(dir);
@@ -369,7 +373,13 @@ test('an old database is upgraded to allow paused events without losing rows', a
   const e = store.get('SELECT * FROM events');
   assert.deepEqual([e.prompt, e.max_attempts, e.source_id], ['keep me', 4, 'x1']);
   store.run(`UPDATE events SET status = 'paused'`);
+  store.run(`UPDATE events SET status = 'parked'`);
   assert.equal(pushEvent(store, { agent: 'bot', source: 'gh', sourceId: 'x1', prompt: 'dup' }), null, 'dedupe rule survived');
+  assert.equal(store.get('SELECT reason FROM attempts WHERE event_id = 1').reason, 'boom');
+  assert.equal(store.get('SELECT name FROM hooks').name, 'mine');
+  store.run(`INSERT INTO hooks (on_kind, command, created_at) VALUES ('event-parked', 'true', 1)`);
+  store.run('DELETE FROM events');
+  assert.equal(store.get('SELECT COUNT(*) n FROM attempts').n, 0, 'attempts still go away with their event');
 });
 
 // ---- Per-event reporting: one bad event must not drag the rest of the batch down. ----
@@ -668,4 +678,151 @@ test('hooks: a broken or hanging hook is logged and does not stop the work', asy
   assert.match(log[0], /hook 1 FAILED for event-done \(exit 9\): boom/);
   assert.match(log[1], /hook 2 FAILED for event-done \(timeout\)/);
   assert.match(log[2], /hook 3 ran for event-done/);
+});
+
+// ---- Time zones: a schedule can be read on another zone's clock. ----
+
+test('cron and clock times in a named time zone, across a clock change', () => {
+  const utc = (...a) => Date.UTC(...a);
+  // Shanghai is UTC+8 all year: 09:00 there is 01:00 UTC.
+  assert.equal(nextCron('0 9 * * *', utc(2026, 10, 23, 0, 0), 'Asia/Shanghai'), utc(2026, 10, 23, 1, 0));
+  assert.equal(nextCron('0 9 * * *', utc(2026, 10, 23, 1, 0), 'Asia/Shanghai'), utc(2026, 10, 24, 1, 0));
+  // The weekday is the one in that zone: Monday 07:00 in Shanghai is still Sunday in UTC.
+  assert.equal(nextCron('0 7 * * 1', utc(2026, 10, 20, 0, 0), 'Asia/Shanghai'), utc(2026, 10, 22, 23, 0));
+  // New York: 09:00 is 14:00 UTC in winter and 13:00 UTC in summer (clocks change on 8 March 2026).
+  assert.equal(nextCron('0 9 * * *', utc(2026, 2, 7, 0, 0), 'America/New_York'), utc(2026, 2, 7, 14, 0));
+  assert.equal(nextCron('0 9 * * *', utc(2026, 2, 8, 0, 0), 'America/New_York'), utc(2026, 2, 8, 13, 0));
+  // 02:30 does not exist on 8 March there; it fires once, an hour later on the clock, not never.
+  assert.equal(nextCron('30 2 * * *', utc(2026, 2, 8, 0, 0), 'America/New_York'), utc(2026, 2, 8, 7, 30));
+  // 01:30 happens twice on 1 November there; after the first one, the next is the following day.
+  const first = nextCron('30 1 * * *', utc(2026, 10, 1, 0, 0), 'America/New_York');
+  assert.equal(first, utc(2026, 10, 1, 5, 30));
+  assert.equal(nextCron('30 1 * * *', first, 'America/New_York'), utc(2026, 10, 2, 6, 30));
+
+  assert.equal(parseAt('09:00', utc(2026, 10, 23, 0, 0), 'Asia/Shanghai'), utc(2026, 10, 23, 1, 0));
+  assert.equal(parseAt('09:00', utc(2026, 10, 23, 2, 0), 'Asia/Shanghai'), utc(2026, 10, 24, 1, 0));
+  assert.throws(() => nextCron('0 9 * * *', 0, 'Mars/Olympus'), /unknown time zone/);
+  assert.equal(nextOccurrence({ kind: 'cron', spec: '0 9 * * *', tz: 'Asia/Shanghai' }, utc(2026, 10, 23, 0, 0)), utc(2026, 10, 23, 1, 0));
+});
+
+// Run the real command line against a test folder.
+async function cliFor(dir) {
+  const { spawnSync } = await import('node:child_process');
+  return (env, ...args) => {
+    const r = spawnSync(process.execPath, [CLI, ...args], { env: { ...process.env, AGENT_CRON_HOME: dir, AGENT_CRON_RUN_ID: '', AGENT_CRON_AGENT: '', ...env }, encoding: 'utf8' });
+    return { code: r.status, out: r.stdout + r.stderr, json: () => JSON.parse(r.stdout) };
+  };
+}
+
+test('--tz on the command line is stored, shown, and kept when the timer moves on', async (t) => {
+  const { dir, store } = setup(t);
+  const cli = await cliFor(dir);
+  const timer = cli({}, 'add', '--cron', '0 9 * * *', '--tz', 'Asia/Shanghai', '--prompt', 'brief', '--json').json();
+  assert.equal(timer.tz, 'Asia/Shanghai');
+  assert.equal(new Date(timer.next_due_at).getUTCHours(), 1);
+  assert.match(cli({}, 'list').out, /cron 0 9 \* \* \* \(Asia\/Shanghai\)/);
+  await tick(store, { now: timer.next_due_at, wait: true });
+  assert.equal(store.get('SELECT next_due_at FROM timers').next_due_at, timer.next_due_at + 24 * 60 * MIN);
+  assert.match(cli({}, 'add', '--cron', '0 9 * * *', '--tz', 'Nowhere/City', '--prompt', 'x').out, /unknown time zone/);
+  assert.match(cli({}, 'add', '--every', '5m', '--tz', 'Asia/Shanghai', '--prompt', 'x').out, /--tz goes with/);
+});
+
+// ---- JSON output: other programs read the same things people read. ----
+
+test('--json prints what the text commands show, as data', async (t) => {
+  const { dir, store } = setup(t);
+  const cli = await cliFor(dir);
+  const timer = cli({}, 'add', '--in', '1h', '--name', 'later', '--prompt', 'do it', '--json').json();
+  assert.deepEqual([timer.id, timer.kind, timer.status, timer.name], [1, 'once', 'active', 'later']);
+  const event = cli({}, 'push', '--prompt', 'now', '--source', 'gh', '--id', 'a1', '--json').json();
+  assert.deepEqual([event.id, event.status, event.tries, event.qa], [1, 'pending', 0, []]);
+  assert.equal(cli({}, 'push', '--prompt', 'now', '--source', 'gh', '--id', 'a1', '--json').json(), null, 'a duplicate is null');
+
+  await tick(store, { wait: true });
+  assert.deepEqual(cli({}, 'list', '--json').json().map((x) => x.id), [1]);
+  assert.deepEqual(cli({}, 'events', '--json').json(), [], 'an empty list is [], not "(nothing)"');
+  const all = cli({}, 'events', '--all', '--json').json();
+  assert.deepEqual([all[0].status, all[0].tries, all[0].last_outcome], ['done', 1, 'done']);
+  const shown = cli({}, 'show-event', '1', '--json').json();
+  assert.deepEqual(shown.attempts.map((a) => a.outcome), ['done']);
+  const run = cli({}, 'show-run', '1', '--json').json();
+  assert.equal(run.status, 'done');
+  assert.match(run.prompt, /You were woken by agent-cron/);
+  assert.equal(cli({}, 'runs', '--json').json().length, 1);
+  assert.equal(cli({}, 'show', '1', '--json').json().prompt, 'do it');
+  assert.equal(cli({}, 'agents', '--json').json()[0].name, 'bot');
+  assert.ok(cli({}, 'log', '--json').json().some((a) => a.kind === 'run'));
+  const status = cli({}, 'status', '--json').json();
+  assert.deepEqual([status.timers_active, status.events.pending, status.events.parked], [1, 0, 0]);
+  const bad = cli({}, 'show', '99', '--json');
+  assert.equal(bad.code, 1);
+  assert.match(bad.out, /no timer 99/);
+});
+
+// ---- Parked events: an agent that needs a person's decision stops and waits for it. ----
+
+test('an agent can park an event on a question; the answer wakes it again without using up a try', async (t) => {
+  // First wake: ask. Second wake (after the answer): save the prompt and finish.
+  const { dir, store, woke } = setup(t, {
+    command: `if [ ! -f "$AGENT_CRON_HOME/asked" ]; then cat > /dev/null; touch "$AGENT_CRON_HOME/asked"; `
+      + `"${process.execPath}" "${CLI}" event ask $AGENT_CRON_EVENT_IDS --question "Merge PR 42 now?" --option yes --option "wait for CI"; `
+      + `else cat > "$AGENT_CRON_HOME/woke-$AGENT_CRON_RUN_ID.txt"; fi`,
+  });
+  process.env.AGENT_CRON_HOME = dir; // the fake agent's own agent-cron calls must land in the test folder
+  t.after(() => { delete process.env.AGENT_CRON_HOME; });
+  const cli = await cliFor(dir);
+  cli({}, 'hook', 'add', '--on', 'event-parked', '--command', `echo "$AGENT_CRON_EVENT_ID|$AGENT_CRON_QUESTION" >> "${dir}/parked.txt"; cat > "${dir}/parked.json"`);
+  pushEvent(store, { agent: 'bot', title: 'release', prompt: 'ship it', maxAttempts: 1 });
+
+  await tick(store, { wait: true });
+  const parked = store.get('SELECT * FROM events WHERE id = 1');
+  assert.deepEqual([parked.status, parked.attempts, parked.asks], ['parked', 1, 1]);
+  assert.equal(store.get('SELECT status FROM runs WHERE id = 1').status, 'done', 'the run itself ended normally');
+  assert.deepEqual(lines(path.join(dir, 'parked.txt')), ['1|Merge PR 42 now?']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'parked.json'), 'utf8')).options, ['yes', 'wait for CI']);
+
+  // Parked work wakes nobody, however many ticks pass.
+  assert.deepEqual((await tick(store, { wait: true })).runs, []);
+  assert.match(cli({}, 'events', '--parked').out, /release +Merge PR 42 now\?/);
+  assert.match(cli({}, 'status').out, /Events parked: +1/);
+  const listed = cli({}, 'events', '--json').json()[0];
+  assert.deepEqual([listed.status, listed.tries, listed.qa[0].question, listed.qa[0].answer], ['parked', 0, 'Merge PR 42 now?', null]);
+
+  // Only a person can answer, and only something that is parked.
+  assert.match(cli({ AGENT_CRON_RUN_ID: '1' }, 'answer', '1', '--text', 'yes').out, /only a person can answer/);
+  assert.match(cli({}, 'answer', '1').out, /usage/);
+  assert.equal(cli({}, 'answer', '1', '--text', 'wait for CI').code, 0);
+  assert.match(cli({}, 'answer', '1', '--text', 'again').out, /it is pending, not waiting for an answer/);
+
+  const r = await tick(store, { wait: true });
+  const prompt = woke(r.runs[0]);
+  assert.match(prompt, /Asked: Merge PR 42 now\?\n  Answered: wait for CI/);
+  assert.doesNotMatch(prompt, /this is a retry/, 'coming back with an answer is not a retry');
+  const done = store.get('SELECT * FROM events WHERE id = 1');
+  assert.deepEqual([done.status, done.attempts, done.asks], ['done', 2, 1], 'a no-retry event still got its one real try');
+  assert.deepEqual(store.all('SELECT outcome FROM attempts WHERE event_id = 1 ORDER BY attempt').map((a) => a.outcome), ['asked', 'done']);
+  assert.match(cli({}, 'show-event', '1').out, /Merge PR 42 now\?\n +choices: yes \| wait for CI\n +answered .*: wait for CI/);
+});
+
+test('only the run working on an event can park it, and a failure after the answer still counts', async (t) => {
+  const { dir, store } = setup(t, { command: 'cat > /dev/null; exit 1' });
+  const cli = await cliFor(dir);
+  const { askEvent, answerEvent } = await import('../src/engine.js');
+  pushEvent(store, { agent: 'bot', prompt: 'x', maxAttempts: 1 });
+  assert.equal(askEvent(store, { id: 1, runId: 1, question: 'q?' }).ok, false, 'not running yet');
+  assert.match(cli({ AGENT_CRON_RUN_ID: '1' }, 'event', 'ask', '1').out, /usage/);
+
+  store.run(`INSERT INTO runs (agent, status, event_ids, started_at) VALUES ('bot', 'running', '1', 1)`);
+  store.run(`UPDATE events SET status = 'running', attempts = 1, run_id = 1`);
+  assert.match(cli({ AGENT_CRON_RUN_ID: '2' }, 'event', 'ask', '1', '--question', 'q?').out, /only the run working on it/);
+  assert.match(cli({}, 'event', 'ask', '1', '--question', 'q?').out, /only the run working on it/, 'not from outside a run either');
+  assert.match(askEvent(store, { id: 1, runId: 1, question: 'q'.repeat(2001) }).reason, /too long/);
+  assert.match(askEvent(store, { id: 1, runId: 1, question: 'q?', options: Array(11).fill('a') }).reason, /at most 10 choices/);
+  assert.match(askEvent(store, { id: 1, runId: 1, question: 'q?', options: [' '] }).reason, /at most 10 choices/);
+  assert.equal(askEvent(store, { id: 1, runId: 1, question: 'q?' }).ok, true);
+  store.run(`UPDATE runs SET status = 'done' WHERE id = 1`);
+  assert.equal(answerEvent(store, { id: 1, answer: 'go' }).ok, true);
+
+  await tick(store, { wait: true });
+  assert.equal(store.get('SELECT status FROM events WHERE id = 1').status, 'failed', 'no-retry: one real try, it failed, so give up');
 });

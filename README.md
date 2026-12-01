@@ -50,6 +50,7 @@ agent-cron add --expires 3h --check '! gh pr checks 42 | grep -q pending' --prom
 |---|---|
 | `--in 30m` / `--at 09:00` | One-off. With no time given, it is looked at within a minute |
 | `--every 15m` / `--cron "0 9 * * 1-5"` | Repeating. Cron has 5 fields, in local time |
+| `--tz Asia/Shanghai` | Read `--cron` or `--at HH:MM` on that time zone's clock, not this machine's. Daylight saving is followed |
 | `--check "<command>"` | The gate. Exit 0 wakes the agent and hands it the command's output. Anything else skips, at no token cost |
 | `--expires 6h` | Stop looking after this long |
 | `--max-fires N` | Cap how many times a repeating timer fires |
@@ -78,13 +79,13 @@ After a run ends, the next batch waits for the next minute's check.
 | | Statuses |
 |---|---|
 | Timer | `active` scheduled · `paused` · `done` · `expired` · `cancelled` |
-| Event | `pending` waiting · `paused` held · `running` · `done` · `failed` given up |
+| Event | `pending` waiting · `paused` held · `parked` waiting for your answer · `running` · `done` · `failed` given up |
 | Run | `running` · `done` · `failed` exited with an error · `lost` crashed · `timeout` |
 
 There are two kinds of pause: `agent-cron pause <timer id>` (adds nothing to the inbox) and `agent-cron pause-event <event id>` (the event stays in the inbox, but no agent is woken for it).
 Undo them with `resume` and `resume-event`.
 
-## Three things a woken agent should do
+## Four things a woken agent should do
 
 These are for the agent. The skill and the wake prompt both teach them.
 
@@ -114,7 +115,27 @@ The retry prompt says "this is a retry" and lists the actions recorded last time
 
 The ledger only helps when the agent actually uses it. When in doubt, add `--no-retry` to the task.
 
-**3. Come back later**
+**3. Ask a person, when it cannot go on alone**
+
+```sh
+agent-cron event ask 12 --question "Merge PR 42 now?" --option "yes" --option "wait for CI"
+```
+
+The event is **parked**: it leaves the queue and wakes nobody until you answer.
+
+```sh
+agent-cron events --parked                 # what is waiting for you, with the question
+agent-cron answer 12 --text "wait for CI"  # back to the inbox; the next run is shown your answer
+```
+
+- Asking is not a failure and uses up no try. A `--no-retry` event still gets its one real try after the answer.
+- Only the run working on an event can park it. Only a person can answer; a woken run cannot answer itself.
+- The next run is a fresh session. It gets every earlier question and answer in its prompt.
+- Nothing tells you about a parked event unless you add an `event-parked` hook (see below).
+- A question is at most 2000 characters, with at most 10 choices.
+- A parked event waits for ever. Delete one you will not answer with `agent-cron rm-event <id>`.
+
+**4. Come back later**
 
 ```sh
 agent-cron followup --in 2h --name "PR re-check" --prompt "Check CI on PR 42 again"
@@ -166,11 +187,12 @@ agent-cron hook list            # also: hook enable|disable|rm <id>
 |---|---|
 | `event-failed` | An event was given up on (tries used up, or `--no-retry`). A failure that will be retried does not count |
 | `event-done` | An event finished |
+| `event-parked` | An agent stopped to ask you something. The question is in `AGENT_CRON_QUESTION` |
 | `timer-expired` | A gated timer ran out without ever firing |
 
 Your command gets these in its environment, and the full details (including every try) as JSON on stdin:
 
-`AGENT_CRON_HOOK`, `AGENT_CRON_SUMMARY` (one readable line), `AGENT_CRON_TITLE`, `AGENT_CRON_REASON`, `AGENT_CRON_AGENT`, `AGENT_CRON_EVENT_ID`, `AGENT_CRON_TIMER_ID`, `AGENT_CRON_TRIES`.
+`AGENT_CRON_HOOK`, `AGENT_CRON_SUMMARY` (one readable line), `AGENT_CRON_TITLE`, `AGENT_CRON_REASON`, `AGENT_CRON_AGENT`, `AGENT_CRON_EVENT_ID`, `AGENT_CRON_TIMER_ID`, `AGENT_CRON_TRIES`, `AGENT_CRON_QUESTION`.
 
 Good to know:
 
@@ -200,6 +222,10 @@ Good to know:
 When an agent fails without reporting, the service writes the reason itself (crashed, timed out, exit code).
 
 Tables line up correctly with Chinese, Japanese and Korean text.
+
+**For programs**: add `--json` to print data, not text. It works on every command in the table above, and on `add` and `push` (which print what they made; a duplicate `push` prints `null`).
+Times are in milliseconds since 1970. An event carries `tries` (real tries, questions not counted) and `qa` (its questions and answers).
+Errors still go to stderr as text, with exit code 1.
 
 ## Clean up
 

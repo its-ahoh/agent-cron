@@ -6,9 +6,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { openStore, connectAgent, addTimer, pushEvent, beginAction, finishAction, addFollowup, HOOK_KINDS } from './store.js';
-import { tick, alive, reportEvent, runHook } from './engine.js';
-import { parseDuration, parseAt, parseCron, nextCron, describeSchedule, formatTime } from './schedule.js';
+import { openStore, connectAgent, addTimer, pushEvent, beginAction, finishAction, addFollowup, readQa, HOOK_KINDS } from './store.js';
+import { tick, alive, reportEvent, askEvent, answerEvent, runHook } from './engine.js';
+import { parseDuration, parseAt, parseCron, nextCron, checkZone, describeSchedule, formatTime } from './schedule.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = path.join(ROOT, 'bin', 'agent-cron.js');
@@ -32,6 +32,7 @@ Setup
 Events
   add --prompt "<what to do>" [--name <title>] [--agent <agent>]
       [--in 30m | --at 09:00 | --every 15m | --cron "0 9 * * 1-5"]   (none = next minute)
+      [--tz Asia/Shanghai]      read --cron or --at HH:MM on that zone's clock (default: this machine's)
       [--check "<shell cmd>"]   exit 0 = wake the agent, anything else = skip
       [--expires 6h] [--max-fires N]
       [--max-attempts N]        how many times to try if the run fails or crashes (default 3)
@@ -42,7 +43,11 @@ Events
   list [--all]                timers
   show <id>                   everything about one timer: when, gate, retry rule, prompt, history
   pause|resume|rm <id>        change a timer (a paused timer adds nothing to the inbox)
-  events [--all | --failed]   the inbox (--failed: only the ones given up on, with the reason)
+  events [--all | --failed | --parked]
+                              the inbox (--failed: only the ones given up on, with the reason;
+                              --parked: only the ones waiting for your answer, with the question)
+  answer <id> --text "<answer>"
+                              answer the question a parked event is waiting on; it goes back to the inbox
   show-event <id>             everything about one event: every try, how it ended and why
   pause-event <id> [<id>...]  hold a waiting event: it stays in the inbox but no agent is woken for it
   resume-event <id> [<id>...] let a paused event go again
@@ -59,10 +64,11 @@ Events
 Hooks (tell me when something happens; you decide how)
   hook add --on <kind> --command "<shell cmd>" [--name <title>]
                               kinds: event-failed (an event was given up on), event-done,
+                              event-parked (an agent stopped to ask you something),
                               timer-expired (a gated timer ran out without ever firing)
                               the command gets AGENT_CRON_SUMMARY, AGENT_CRON_TITLE, AGENT_CRON_REASON,
                               AGENT_CRON_AGENT, AGENT_CRON_EVENT_ID, AGENT_CRON_TIMER_ID, AGENT_CRON_TRIES,
-                              AGENT_CRON_HOOK in its environment, and the full details as JSON on stdin
+                              AGENT_CRON_QUESTION, AGENT_CRON_HOOK in its environment, and the full details as JSON on stdin
   hook list
   hook test <id>              run it now with a made-up notice, to see that it works
   hook enable|disable|rm <id>
@@ -74,11 +80,19 @@ Follow-up (for agents: the safe way for a woken run to come back later)
 Reporting (for agents: say how each event went, so one bad event does not drag down the batch)
   event done <id> [<id>...] [--note <text>]
   event fail <id> [<id>...] [--note <text>]    retried later if tries remain
+  event ask <id> --question "<text>" [--option "<choice>"]...
+                              cannot go on without a person: park the event until they answer.
+                              Asking uses up no try. The next run is shown the answer
 
 Ledger (for agents: wrap any action that must not happen twice)
   action begin <key> [--force]   exit 0 = go ahead, 10 = already done, 11 = started before, outcome unknown
   action done <key> [--note <text>]
   action list
+
+Output for programs
+  --json                      on any command that shows or adds something (agents, list, show, events,
+                              show-event, runs, show-run, log, status, action list, hook list, add, push):
+                              print JSON instead of text. Times are in milliseconds since 1970
 `;
 
 function parse(argv, options = {}) {
@@ -100,7 +114,13 @@ export function displayWidth(text) {
 
 const padEnd = (text, width) => text + ' '.repeat(Math.max(0, width - displayWidth(text)));
 
+// --json: commands print one JSON value instead of text, for programs that read the output.
+let asJson = false;
+const emit = (data) => console.log(JSON.stringify(data, null, 2));
+const eventJson = (e) => ({ ...e, tries: e.attempts - e.asks, qa: readQa(e) });
+
 function table(rows, cols) {
+  if (asJson) return emit(rows);
   if (!rows.length) return console.log('(nothing)');
   const cells = rows.map((r) => cols.map(([, get]) => String(get(r) ?? '-')));
   const widths = cols.map(([head], i) => Math.max(displayWidth(head), ...cells.map((c) => displayWidth(c[i]))));
@@ -142,6 +162,11 @@ function sampleNotice(kind) {
   if (kind === 'timer-expired') {
     return { ...base, summary: 'Test notice: expired without ever firing: "hook test" (claude).', reason: 'the check never passed before the timer expired',
       timer: { id: 0, check: 'false', skipped: 3, prompt: 'This is a test.' } };
+  }
+  if (kind === 'event-parked') {
+    return { ...base, summary: 'Test notice: "hook test" (claude) is waiting for your answer: is this only a test?', reason: null,
+      question: 'is this only a test?', options: ['yes', 'no'],
+      event: { id: 0, status: 'parked', source: 'test', timer_id: null, tries: 1, prompt: 'This is a test.' } };
   }
   const failed = kind === 'event-failed';
   return {
@@ -201,7 +226,7 @@ const commands = {
   add(store, argv) {
     const { values: v } = parse(argv, {
       prompt: str, name: str, agent: str, in: str, at: str, every: str, cron: str,
-      check: str, expires: str, 'max-fires': str, 'no-retry': flag, 'max-attempts': str,
+      check: str, expires: str, 'max-fires': str, 'no-retry': flag, 'max-attempts': str, tz: str,
     });
     if (!v.prompt?.trim()) throw new Error('--prompt is required: say what the agent should do when woken');
     if (['in', 'at', 'every', 'cron'].filter((k) => v[k] !== undefined).length > 1) {
@@ -210,7 +235,11 @@ const commands = {
     const now = Date.now();
     const t = { agent: resolveAgent(store, v.agent), name: v.name, prompt: v.prompt, check: v.check, kind: 'once', nextDueAt: now };
     if (v.in) t.nextDueAt = now + parseDuration(v.in);
-    if (v.at) t.nextDueAt = parseAt(v.at, now);
+    if (v.tz !== undefined) {
+      if (!v.cron && !v.at) throw new Error('--tz goes with --cron or --at HH:MM');
+      checkZone(v.tz);
+    }
+    if (v.at) t.nextDueAt = parseAt(v.at, now, v.tz);
     if (v.every) {
       const ms = parseDuration(v.every);
       if (ms < 60_000) throw new Error('--every must be at least 1m');
@@ -218,7 +247,7 @@ const commands = {
     }
     if (v.cron) {
       parseCron(v.cron);
-      Object.assign(t, { kind: 'cron', spec: v.cron, nextDueAt: nextCron(v.cron, now) });
+      Object.assign(t, { kind: 'cron', spec: v.cron, tz: v.tz, nextDueAt: nextCron(v.cron, now, v.tz) });
     }
     t.maxAttempts = attemptLimit(v);
     if (v.expires) t.expiresAt = now + parseDuration(v.expires);
@@ -227,6 +256,7 @@ const commands = {
       if (!Number.isInteger(t.maxFires) || t.maxFires < 1) throw new Error('--max-fires must be a whole number, 1 or more');
     }
     const timer = addTimer(store, t, now);
+    if (asJson) return emit(timer);
     const when = timer.next_due_at <= now ? 'within a minute' : formatTime(timer.next_due_at);
     console.log(`Added timer ${timer.id} for ${timer.agent} (${describeSchedule(timer)}). Next check: ${when}.`);
     if (timer.check_cmd && timer.kind === 'once' && !timer.expires_at) {
@@ -242,6 +272,7 @@ const commands = {
       agent: resolveAgent(store, v.agent), source: v.source, sourceId: v.id, title: v.name, prompt: v.prompt, context: v.context,
       maxAttempts: attemptLimit(v),
     });
+    if (asJson) return emit(event ? eventJson(event) : null);
     console.log(event ? `Added event ${event.id} to the inbox of ${event.agent}.` : 'Duplicate: that source and id are already in the inbox. Ignored.');
   },
 
@@ -262,6 +293,13 @@ const commands = {
     const { positionals: [id] } = parse(argv);
     const t = store.get('SELECT * FROM timers WHERE id = ?', Number(id));
     if (!t) throw new Error(`no timer ${id}`);
+    if (asJson) {
+      return emit({
+        ...t,
+        events: store.all('SELECT * FROM events WHERE timer_id = ? ORDER BY id', t.id).map(eventJson),
+        history: store.all('SELECT * FROM (SELECT * FROM activity WHERE timer_id = ? ORDER BY id DESC LIMIT 50) ORDER BY id', t.id),
+      });
+    }
     const tries = t.max_attempts ?? defaultAttempts();
     const rows = [
       ['Timer', `${t.id}${t.name ? `  "${t.name}"` : ''}`],
@@ -298,32 +336,43 @@ const commands = {
   rm: (store, argv) => setTimerStatus(store, argv, 'cancelled', ['active', 'paused']),
 
   events(store, argv) {
-    const { values: v } = parse(argv, { all: flag, failed: flag });
-    const want = v.failed ? `status = 'failed'` : v.all ? '1' : `status IN ('pending','paused','running')`;
+    const { values: v } = parse(argv, { all: flag, failed: flag, parked: flag });
+    const want = v.failed ? `status = 'failed'` : v.parked ? `status = 'parked'` : v.all ? '1' : `status IN ('pending','paused','parked','running')`;
     const rows = store.all(
       `SELECT * FROM (
          SELECT e.*, a.outcome AS last_outcome, a.reason AS last_reason FROM events e
          LEFT JOIN attempts a ON a.event_id = e.id AND a.attempt = (SELECT MAX(attempt) FROM attempts WHERE event_id = e.id)
          WHERE ${want} ORDER BY e.id DESC LIMIT 50) ORDER BY id`);
+    if (asJson) return emit(rows.map(eventJson));
+    if (v.parked) {
+      table(rows, [
+        ['ID', (e) => e.id], ['AGENT', (e) => e.agent], ['SINCE', (e) => formatTime(e.updated_at)],
+        ['TITLE', (e) => clip(e.title || e.prompt, 28)], ['QUESTION', (e) => clip(readQa(e).at(-1)?.question, 70)],
+      ]);
+      if (rows.length) console.log('\nAnswer one: agent-cron answer <id> --text "<answer>"   Full question: agent-cron show-event <id>');
+      return;
+    }
     table(rows, [
       ['ID', (e) => e.id], ['AGENT', (e) => e.agent], ['STATUS', (e) => e.status], ['SOURCE', (e) => e.source],
-      ['TRIES', (e) => e.attempts], ['RUN', (e) => e.run_id], ['CREATED', (e) => formatTime(e.created_at)],
+      ['TRIES', (e) => e.attempts - e.asks], ['RUN', (e) => e.run_id], ['CREATED', (e) => formatTime(e.created_at)],
       ['TITLE', (e) => clip(e.title || e.prompt, 28)],
-      ['LAST PROBLEM', (e) => (e.last_outcome && e.last_outcome !== 'done' ? clip(e.last_reason || e.last_outcome, 60) : '-')],
+      ['LAST PROBLEM', (e) => (e.last_outcome && !['done', 'asked'].includes(e.last_outcome) ? clip(e.last_reason || e.last_outcome, 60) : '-')],
     ]);
-    if (rows.some((e) => e.last_outcome && e.last_outcome !== 'done')) console.log('\nFull story of one event: agent-cron show-event <id>');
+    if (rows.some((e) => e.status === 'parked')) console.log('\nSome events are parked, waiting for your answer: agent-cron events --parked');
+    if (rows.some((e) => e.last_outcome && !['done', 'asked'].includes(e.last_outcome))) console.log('\nFull story of one event: agent-cron show-event <id>');
   },
 
   'show-event'(store, argv) {
     const { positionals: [id] } = parse(argv);
     const e = store.get('SELECT * FROM events WHERE id = ?', Number(id));
     if (!e) throw new Error(`no event ${id}`);
+    if (asJson) return emit({ ...eventJson(e), attempts: store.all('SELECT * FROM attempts WHERE event_id = ? ORDER BY attempt', e.id) });
     const limit = e.max_attempts ?? defaultAttempts();
     const rows = [
       ['Event', `${e.id}${e.title ? `  "${e.title}"` : ''}`],
       ['Agent', e.agent],
       ['Status', e.status],
-      ['Tries', `${e.attempts} used of ${limit}`],
+      ['Tries', `${e.attempts - e.asks} used of ${limit}`],
       ['Came from', e.timer_id ? `timer ${e.timer_id}` : `${e.source} (${e.source_id})`],
       ['Created', formatTime(e.created_at)],
       ['Last change', formatTime(e.updated_at)],
@@ -331,14 +380,23 @@ const commands = {
     for (const [k, val] of rows) console.log(`${`${k}:`.padEnd(14)}${val}`);
     console.log(`\nPrompt:\n${e.prompt.trim().replace(/^/gm, '  ')}`);
     if (e.context) console.log(`\nCheck output it came with:\n${e.context.trim().replace(/^/gm, '  ')}`);
+    const qa = readQa(e);
+    if (qa.length) {
+      console.log('\nQuestions it asked:');
+      for (const q of qa) {
+        console.log(`  ${formatTime(q.asked_at)}  ${q.question}`);
+        if (q.options?.length) console.log(`      choices: ${q.options.join(' | ')}`);
+        console.log(q.answer == null ? `      not answered yet. Answer it: agent-cron answer ${e.id} --text "<answer>"` : `      answered ${formatTime(q.answered_at)}: ${q.answer}`);
+      }
+    }
     const tries = store.all('SELECT * FROM attempts WHERE event_id = ? ORDER BY attempt', e.id);
-    console.log('\nTries:');
+    console.log('\nRuns:');
     if (!tries.length) console.log(e.status === 'running' ? '  (first try is running now)' : '  (not tried yet)');
     for (const a of tries) {
-      const how = { done: 'done', failed: 'FAILED', lost: 'CRASHED', timeout: 'TIMED OUT' }[a.outcome];
+      const how = { done: 'done', failed: 'FAILED', lost: 'CRASHED', timeout: 'TIMED OUT', asked: 'asked a question' }[a.outcome];
       const who = a.said_by === 'agent' ? 'reported by the agent' : 'not reported; taken from how the run ended';
       console.log(`  #${a.attempt}  ${formatTime(a.at)}  run ${a.run_id}  ${how}  (${who})`);
-      if (a.reason) console.log(`      why: ${a.reason}`);
+      if (a.reason && a.outcome !== 'asked') console.log(`      why: ${a.reason}`);
     }
     const runIds = [...new Set(tries.map((a) => a.run_id).filter(Boolean))];
     if (runIds.length) console.log(`\nWhat the agent said in full: ${runIds.map((r) => `agent-cron show-run ${r}`).join('   ')}`);
@@ -358,6 +416,7 @@ const commands = {
     const run = store.get('SELECT * FROM runs WHERE id = ?', Number(id));
     if (!run) throw new Error(`no run ${id}`);
     const read = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch { return '(missing)\n'; } };
+    if (asJson) return emit({ ...run, prompt: read(path.join(store.dir, 'runs', `${run.id}.prompt.md`)), output: read(run.log_path) });
     console.log(`Run ${run.id}  agent ${run.agent}  status ${run.status}  exit ${run.exit_code ?? '-'}  started ${formatTime(run.started_at)}`);
     console.log('\n===== prompt =====');
     process.stdout.write(read(path.join(store.dir, 'runs', `${run.id}.prompt.md`)));
@@ -374,12 +433,24 @@ const commands = {
   status(store) {
     const pid = daemonPid(store);
     const last = Number(store.getMeta('last_tick'));
-    console.log(pid ? `Daemon: running (pid ${pid}), last check ${last ? formatTime(last) : 'not yet'}` : 'Daemon: NOT running');
     const count = (sql) => store.get(sql).n;
+    const events = (status) => count(`SELECT COUNT(*) n FROM events WHERE status = '${status}'`);
+    if (asJson) {
+      return emit({
+        daemon_pid: pid, last_tick: last || null, home: store.dir,
+        agents_connected: count('SELECT COUNT(*) n FROM agents WHERE connected = 1'),
+        timers_active: count(`SELECT COUNT(*) n FROM timers WHERE status = 'active'`),
+        events: { pending: events('pending'), paused: events('paused'), parked: events('parked'), running: events('running'), failed: events('failed') },
+        hooks_enabled: count('SELECT COUNT(*) n FROM hooks WHERE enabled = 1'),
+        runs_in_progress: count(`SELECT COUNT(*) n FROM runs WHERE status = 'running'`),
+      });
+    }
+    console.log(pid ? `Daemon: running (pid ${pid}), last check ${last ? formatTime(last) : 'not yet'}` : 'Daemon: NOT running');
     console.log(`Agents connected: ${count('SELECT COUNT(*) n FROM agents WHERE connected = 1')}`);
     console.log(`Active timers:    ${count(`SELECT COUNT(*) n FROM timers WHERE status = 'active'`)}`);
     console.log(`Events waiting:   ${count(`SELECT COUNT(*) n FROM events WHERE status = 'pending'`)}`);
     console.log(`Events paused:    ${count(`SELECT COUNT(*) n FROM events WHERE status = 'paused'`)}`);
+    console.log(`Events parked:    ${events('parked')}${events('parked') ? '   <- waiting for your answer. See: agent-cron events --parked' : ''}`);
     const failed = count(`SELECT COUNT(*) n FROM events WHERE status = 'failed'`);
     console.log(`Events failed:    ${failed}${failed ? '   <- gave up on these. See why: agent-cron events --failed' : ''}`);
     console.log(`Hooks:            ${count('SELECT COUNT(*) n FROM hooks WHERE enabled = 1')}${count('SELECT COUNT(*) n FROM hooks WHERE enabled = 1') ? '' : '   (none: nothing tells you when an event fails. See: agent-cron help)'}`);
@@ -464,9 +535,18 @@ const commands = {
   },
 
   event(store, argv) {
-    const { values: v, positionals: [verb, ...ids] } = parse(argv, { note: str });
-    if (!['done', 'fail'].includes(verb) || !ids.length) throw new Error('usage: agent-cron event done|fail <id> [<id>...] [--note <text>]');
+    const { values: v, positionals: [verb, ...ids] } = parse(argv, { note: str, question: str, option: { type: 'string', multiple: true } });
     const runId = Number(process.env.AGENT_CRON_RUN_ID) || null;
+    if (verb === 'ask') {
+      if (ids.length !== 1 || !v.question?.trim()) throw new Error('usage: agent-cron event ask <id> --question "<text>" [--option "<choice>"]...');
+      const r = askEvent(store, { id: Number(ids[0]), runId, question: v.question, options: v.option ?? [] });
+      if (!r.ok) {
+        console.log(`Event ${ids[0]}: not parked, ${r.reason}.`);
+        process.exitCode = 1;
+      } else console.log(`Event ${ids[0]} is parked until a person answers. Stop working on it now; you will be woken again with the answer.`);
+      return;
+    }
+    if (!['done', 'fail'].includes(verb) || !ids.length) throw new Error('usage: agent-cron event done|fail <id> [<id>...] [--note <text>]  |  event ask <id> --question "<text>"');
     for (const id of ids) {
       const r = reportEvent(store, { id: Number(id), outcome: verb, runId, note: v.note });
       if (!r.ok) {
@@ -475,6 +555,16 @@ const commands = {
       } else if (verb === 'done') console.log(`Event ${id} recorded as done.`);
       else console.log(r.status === 'pending' ? `Event ${id} recorded as failed. It will be tried again.` : `Event ${id} recorded as failed. No tries left, so it will not be tried again.`);
     }
+  },
+
+  answer(store, argv) {
+    const { values: v, positionals: [id] } = parse(argv, { text: str });
+    // The answer is a person's decision, so the run that asked must not be able to give it to itself.
+    if (process.env.AGENT_CRON_RUN_ID) throw new Error('only a person can answer, not a woken run');
+    if (!id || !v.text?.trim()) throw new Error('usage: agent-cron answer <event id> --text "<answer>"');
+    const r = answerEvent(store, { id: Number(id), answer: v.text });
+    if (!r.ok) throw new Error(`event ${id}: ${r.reason}`);
+    console.log(`Event ${id} answered. It is back in the inbox and will be picked up within a minute.`);
   },
 
   'pause-event': (store, argv) => setEventStatus(store, argv, 'pending', 'paused'),
@@ -665,14 +755,15 @@ function setTimerStatus(store, argv, status, from) {
   let due = timer.next_due_at;
   // A resumed schedule waits for its next slot instead of firing for the time it was paused.
   if (status === 'active' && timer.kind !== 'once' && due <= Date.now()) {
-    due = timer.kind === 'cron' ? nextCron(timer.spec) : Date.now() + Number(timer.spec);
+    due = timer.kind === 'cron' ? nextCron(timer.spec, Date.now(), timer.tz) : Date.now() + Number(timer.spec);
   }
   store.run('UPDATE timers SET status = ?, next_due_at = ? WHERE id = ?', status, due, timer.id);
   console.log(`Timer ${timer.id} is now ${status}.`);
 }
 
 export async function main(argv) {
-  const [name, ...rest] = argv;
+  asJson = argv.includes('--json');
+  const [name, ...rest] = argv.filter((a) => a !== '--json');
   if (!name || ['help', '--help', '-h'].includes(name)) return void process.stdout.write(HELP);
   const command = commands[name];
   if (!command) throw new Error(`unknown command "${name}". Try: agent-cron help`);

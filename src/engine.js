@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { pushEvent, recordAttempt, noticeForEvent, noticeForExpiredTimer } from './store.js';
+import { pushEvent, recordAttempt, noticeForEvent, noticeForExpiredTimer, readQa } from './store.js';
 import { nextOccurrence } from './schedule.js';
 
 const num = (name, fallback) => Number(process.env[name]) || fallback;
@@ -155,11 +155,11 @@ export function finishRun(store, runId, { status, exitCode = null }, now = Date.
     } else {
       // Back to the inbox for another try, until the attempts run out.
       store.run(
-        `UPDATE events SET status = CASE WHEN attempts >= COALESCE(max_attempts, ?) THEN 'failed' ELSE 'pending' END,
+        `UPDATE events SET status = CASE WHEN attempts - asks >= COALESCE(max_attempts, ?) THEN 'failed' ELSE 'pending' END,
            updated_at = ? WHERE run_id = ? AND status = 'running'`,
         settings().maxAttempts, now, runId);
       for (const e of store.all(`SELECT * FROM events WHERE run_id = ? AND status = 'failed' AND updated_at = ?`, runId, now)) {
-        const why = e.max_attempts === 1 ? 'it is marked no-retry' : `${e.attempts} attempts used`;
+        const why = e.max_attempts === 1 ? 'it is marked no-retry' : `${e.attempts - e.asks} attempts used`;
         store.log('gave-up', `event ${e.id} (${e.title || e.source}) will not be retried: ${why}`, { agent: run.agent, timerId: e.timer_id, at: now });
       }
     }
@@ -179,7 +179,7 @@ export function reportEvent(store, { id, outcome, runId = null, note = null }, n
     if (e.status !== 'running') return { ok: false, reason: `it is ${e.status}, not being worked on` };
     if (runId && e.run_id !== runId) return { ok: false, reason: `it belongs to run ${e.run_id}, not this run` };
     const limit = e.max_attempts ?? settings().maxAttempts;
-    const status = outcome === 'done' ? 'done' : e.attempts >= limit ? 'failed' : 'pending';
+    const status = outcome === 'done' ? 'done' : e.attempts - e.asks >= limit ? 'failed' : 'pending';
     store.run('UPDATE events SET status = ?, updated_at = ? WHERE id = ?', status, now, id);
     recordAttempt(store, { eventId: id, attempt: e.attempts, runId: e.run_id, outcome: outcome === 'done' ? 'done' : 'failed', reason: note, saidBy: 'agent' }, now);
     noticeForEvent(store, id, now);
@@ -188,10 +188,51 @@ export function reportEvent(store, { id, outcome, runId = null, note = null }, n
     const where = { agent: e.agent, timerId: e.timer_id, at: now };
     store.log('event', `event ${id} (${label}) reported ${outcome === 'done' ? 'done' : 'failed'} by run ${e.run_id}${tail}`, where);
     if (status === 'failed') {
-      const why = limit === 1 ? 'it is marked no-retry' : `${e.attempts} attempts used`;
+      const why = limit === 1 ? 'it is marked no-retry' : `${e.attempts - e.asks} attempts used`;
       store.log('gave-up', `event ${id} (${label}) will not be retried: ${why}`, where);
     }
     return { ok: true, status };
+  });
+}
+
+const ASK_LIMITS = { question: 2000, options: 10, option: 200 };
+
+// An agent cannot go on without a person's decision. The event is parked: it leaves the queue, keeps
+// the question, and wakes nobody until a person answers. Asking is not a failure and uses up no try.
+export function askEvent(store, { id, runId = null, question, options = [] }, now = Date.now()) {
+  return store.tx(() => {
+    const e = store.get('SELECT * FROM events WHERE id = ?', id);
+    if (!e) return { ok: false, reason: 'not found' };
+    if (e.status !== 'running') return { ok: false, reason: `it is ${e.status}, not being worked on` };
+    if (!runId || e.run_id !== runId) return { ok: false, reason: `only the run working on it (run ${e.run_id}) can ask` };
+    if (!question?.trim()) return { ok: false, reason: 'no question given' };
+    // The question is written by an agent and is handed to hooks through the environment, so keep it small.
+    if (question.length > ASK_LIMITS.question) return { ok: false, reason: `the question is too long (limit ${ASK_LIMITS.question} characters)` };
+    if (options.length > ASK_LIMITS.options || options.some((o) => !o.trim() || o.length > ASK_LIMITS.option)) {
+      return { ok: false, reason: `give at most ${ASK_LIMITS.options} choices, each 1 to ${ASK_LIMITS.option} characters` };
+    }
+    const qa = [...readQa(e), { question: question.trim(), options, asked_at: now, run_id: runId, answer: null, answered_at: null }];
+    store.run(`UPDATE events SET status = 'parked', asks = asks + 1, qa = ?, updated_at = ? WHERE id = ?`, JSON.stringify(qa), now, id);
+    recordAttempt(store, { eventId: id, attempt: e.attempts, runId, outcome: 'asked', reason: question.trim(), saidBy: 'agent' }, now);
+    noticeForEvent(store, id, now);
+    store.log('event', `event ${id} (${e.title || e.source}) parked by run ${runId}, waiting for an answer: ${question.trim()}`,
+      { agent: e.agent, timerId: e.timer_id, at: now });
+    return { ok: true };
+  });
+}
+
+// A person answers a parked event. It goes back to the inbox, and the next run is shown the answer.
+export function answerEvent(store, { id, answer }, now = Date.now()) {
+  return store.tx(() => {
+    const e = store.get('SELECT * FROM events WHERE id = ?', id);
+    if (!e) return { ok: false, reason: 'not found' };
+    if (e.status !== 'parked') return { ok: false, reason: `it is ${e.status}, not waiting for an answer` };
+    if (!answer?.trim()) return { ok: false, reason: 'no answer given' };
+    const qa = readQa(e);
+    Object.assign(qa.at(-1), { answer: answer.trim(), answered_at: now });
+    store.run(`UPDATE events SET status = 'pending', qa = ?, updated_at = ? WHERE id = ?`, JSON.stringify(qa), now, id);
+    store.log('event', `event ${id} (${e.title || e.source}) answered, back in the inbox`, { agent: e.agent, timerId: e.timer_id, at: now });
+    return { ok: true };
   });
 }
 
@@ -228,8 +269,14 @@ export function buildPrompt(agent, events, runId, priorActions = []) {
     lines.push(`## Event ${i + 1}: ${e.title || `${e.source} event`} (id ${e.id}, source ${e.source}, attempt ${e.attempts})`);
     lines.push('', e.prompt.trim(), '');
     if (e.context) lines.push('Output of the check that triggered this:', '```', e.context, '```', '');
+    const answered = readQa(e).filter((q) => q.answer != null);
+    if (answered.length) {
+      lines.push('An earlier run of this event stopped to ask a person. Carry on from their answer; do not ask the same thing again.');
+      for (const q of answered) lines.push(`- Asked: ${q.question}`, `  Answered: ${q.answer}`);
+      lines.push('');
+    }
   });
-  if (events.some((e) => e.attempts > 1)) {
+  if (events.some((e) => e.attempts - (e.asks ?? 0) > 1)) {
     lines.push(
       '## Warning: this is a retry',
       '',
@@ -258,6 +305,7 @@ export function buildPrompt(agent, events, runId, priorActions = []) {
     'Around every action that must not happen twice, use the ledger:',
     '  `agent-cron action begin <key>` first. Exit 0 = go ahead. Exit 10 = already done, skip. Exit 11 = unknown, verify first.',
     '  `agent-cron action done <key>` right after it succeeds.',
+    'Only if you cannot go on without a decision from a person: `agent-cron event ask <id> --question "<one clear question>"` (add `--option "<choice>"` for each choice), then stop work on that event. You are woken again with their answer.',
     'If something needs you to come back later: `agent-cron followup --in 2h --prompt "<what to do then, with paths and ids>"` (or `--at 09:00`).',
     'If nothing needs doing, say so in one line and finish.');
   return lines.join('\n');
@@ -265,7 +313,7 @@ export function buildPrompt(agent, events, runId, priorActions = []) {
 
 // Ledger entries written by earlier runs that handled any of these events.
 function priorActions(store, agent, events) {
-  const retried = events.filter((e) => e.attempts > 1).map((e) => e.id);
+  const retried = events.filter((e) => e.attempts - (e.asks ?? 0) > 1).map((e) => e.id);
   if (!retried.length) return [];
   const runIds = store.all(`SELECT id, event_ids FROM runs WHERE agent = ? AND status != 'running'`, agent.name)
     .filter((r) => r.event_ids.split(',').some((id) => retried.includes(Number(id))))
@@ -384,6 +432,7 @@ export function runHook(hook, payload, { timeoutMs = settings().hookTimeoutMs } 
         AGENT_CRON_EVENT_ID: str(payload.event?.id),
         AGENT_CRON_TIMER_ID: str(payload.timer?.id ?? payload.event?.timer_id),
         AGENT_CRON_TRIES: str(payload.event?.tries),
+        AGENT_CRON_QUESTION: str(payload.question),
         AGENT_CRON_RUN_ID: '',
       },
       stdio: ['pipe', 'pipe', 'pipe'],

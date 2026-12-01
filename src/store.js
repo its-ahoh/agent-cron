@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS timers (
   name            TEXT,
   kind            TEXT NOT NULL CHECK (kind IN ('once','every','cron')),
   spec            TEXT,                -- every: interval in ms; cron: the expression
+  tz              TEXT,                -- cron only: the time zone its clock is read in; NULL = this machine's
   next_due_at     INTEGER NOT NULL,
   prompt          TEXT NOT NULL,
   check_cmd       TEXT,                -- optional gate: exit 0 = wake the agent, anything else = skip
@@ -58,8 +59,11 @@ CREATE TABLE IF NOT EXISTS events (
   prompt     TEXT NOT NULL,
   context    TEXT,                     -- e.g. what the check command printed
   status     TEXT NOT NULL DEFAULT 'pending'
-             CHECK (status IN ('pending','paused','running','done','failed')),  -- paused = held by hand
-  attempts   INTEGER NOT NULL DEFAULT 0,
+             CHECK (status IN ('pending','paused','parked','running','done','failed')),
+             -- paused = held by hand; parked = the agent stopped to ask a person and waits for the answer
+  attempts   INTEGER NOT NULL DEFAULT 0,  -- runs that picked this event up
+  asks       INTEGER NOT NULL DEFAULT 0,  -- how many of those ended in a question; they do not count as tries
+  qa         TEXT,                     -- JSON list of { question, options, asked_at, run_id, answer, answered_at }
   max_attempts INTEGER,                -- NULL = the global default; 1 = never retry
   run_id     INTEGER,
   created_at INTEGER NOT NULL,
@@ -73,7 +77,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
   attempt  INTEGER NOT NULL,
   run_id   INTEGER,
-  outcome  TEXT NOT NULL CHECK (outcome IN ('done','failed','lost','timeout')),
+  outcome  TEXT NOT NULL CHECK (outcome IN ('done','failed','lost','timeout','asked')),
   reason   TEXT,
   said_by  TEXT NOT NULL CHECK (said_by IN ('agent','run')),  -- agent = it reported; run = taken from how the run ended
   at       INTEGER NOT NULL,
@@ -121,7 +125,7 @@ CREATE TABLE IF NOT EXISTS actions (
 -- Only people add these. They run with the user's own permissions, like check commands.
 CREATE TABLE IF NOT EXISTS hooks (
   id         INTEGER PRIMARY KEY,
-  on_kind    TEXT NOT NULL CHECK (on_kind IN ('event-failed','event-done','timer-expired')),
+  on_kind    TEXT NOT NULL CHECK (on_kind IN ('event-failed','event-done','event-parked','timer-expired')),
   name       TEXT,
   command    TEXT NOT NULL,
   enabled    INTEGER NOT NULL DEFAULT 1,
@@ -147,25 +151,39 @@ export function openStore(dir = homeDir()) {
   db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
   db.exec(SCHEMA);
   // Databases made before a column existed get it added here.
-  for (const [table, column, type] of [['timers', 'max_attempts', 'INTEGER'], ['events', 'max_attempts', 'INTEGER'], ['timers', 'origin_run', 'INTEGER']]) {
+  for (const [table, column, type] of [
+    ['timers', 'max_attempts', 'INTEGER'], ['events', 'max_attempts', 'INTEGER'], ['timers', 'origin_run', 'INTEGER'],
+    ['timers', 'tz', 'TEXT'], ['events', 'asks', 'INTEGER NOT NULL DEFAULT 0'], ['events', 'qa', 'TEXT'],
+  ]) {
     const has = db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
     if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
-  // Older databases do not allow the 'paused' event status. SQLite cannot change a CHECK in place,
-  // so rebuild the table once, keeping every row.
-  const eventsSql = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'events'`).get().sql;
-  if (!eventsSql.includes("'paused'")) {
-    const cols = 'id, agent, source, source_id, timer_id, title, prompt, context, status, attempts, max_attempts, run_id, created_at, updated_at';
+  // Older databases do not allow the newer statuses ('paused', 'parked', ...). SQLite cannot change a
+  // CHECK in place, so rebuild those tables once, keeping every row.
+  const tableSql = (name) => db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name).sql;
+  const outdated = () => !tableSql('events').includes("'parked'");
+  if (outdated()) {
+    const tables = ['events', 'attempts', 'hooks'];
+    const columns = (name) => db.prepare(`PRAGMA table_info(${name})`).all().map((c) => c.name);
+    db.exec('PRAGMA foreign_keys = OFF'); // rows are copied as they are; nothing may cascade while tables are swapped
     db.exec('BEGIN IMMEDIATE');
     try {
-      // attempts points at events; drop it first so the rename cannot redirect it (it is empty this early).
-      db.exec('DROP TABLE IF EXISTS attempts; ALTER TABLE events RENAME TO events_old; DROP INDEX IF EXISTS events_pending;');
-      db.exec(SCHEMA);
-      db.exec(`INSERT INTO events (${cols}) SELECT ${cols} FROM events_old; DROP TABLE events_old;`);
+      if (outdated()) { // another process may have done it while this one waited for the lock
+        for (const name of tables) db.exec(`ALTER TABLE ${name} RENAME TO ${name}_old`);
+        db.exec('DROP INDEX IF EXISTS events_pending');
+        db.exec(SCHEMA);
+        for (const name of tables) {
+          const now = columns(name);
+          const cols = columns(`${name}_old`).filter((c) => now.includes(c)).join(', ');
+          db.exec(`INSERT INTO ${name} (${cols}) SELECT ${cols} FROM ${name}_old; DROP TABLE ${name}_old;`);
+        }
+      }
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON');
     }
   }
 
@@ -214,9 +232,9 @@ export function connectAgent(store, { name, command, cwd = null, timeoutMs = nul
 export function addTimer(store, t, now = Date.now()) {
   if (!store.get('SELECT 1 FROM agents WHERE name = ?', t.agent)) throw new Error(`unknown agent "${t.agent}"`);
   const { lastInsertRowid } = store.run(
-    `INSERT INTO timers (agent, name, kind, spec, next_due_at, prompt, check_cmd, expires_at, max_fires, max_attempts, origin_run, created_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-    t.agent, t.name ?? null, t.kind ?? 'once', t.spec ?? null, t.nextDueAt ?? now, t.prompt,
+    `INSERT INTO timers (agent, name, kind, spec, tz, next_due_at, prompt, check_cmd, expires_at, max_fires, max_attempts, origin_run, created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    t.agent, t.name ?? null, t.kind ?? 'once', t.spec ?? null, t.tz ?? null, t.nextDueAt ?? now, t.prompt,
     t.check ?? null, t.expiresAt ?? null, t.maxFires ?? null, t.maxAttempts ?? null, t.originRun ?? null, now);
   return store.get('SELECT * FROM timers WHERE id = ?', lastInsertRowid);
 }
@@ -299,16 +317,36 @@ export function recordAttempt(store, { eventId, attempt, runId, outcome, reason 
     eventId, attempt, runId, outcome, reason, saidBy, now);
 }
 
-export const HOOK_KINDS = ['event-failed', 'event-done', 'timer-expired'];
+export const HOOK_KINDS = ['event-failed', 'event-done', 'event-parked', 'timer-expired'];
+
+// The questions an event's runs asked a person, oldest first, each with its answer once there is one.
+export function readQa(event) {
+  try {
+    const list = JSON.parse(event.qa || '[]');
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
 
 function addNotice(store, kind, payload, now) {
   store.run('INSERT INTO notices (kind, payload, created_at) VALUES (?,?,?)', kind, JSON.stringify({ hook: kind, at: now, ...payload }), now);
 }
 
-// Queue a notice for an event that has just reached its final state (done or failed).
+// Queue a notice for an event that has just reached its final state (done or failed), or that is
+// parked on a question only a person can answer.
 export function noticeForEvent(store, eventId, now = Date.now()) {
   const e = store.get('SELECT * FROM events WHERE id = ?', eventId);
-  if (!e || !['done', 'failed'].includes(e.status)) return;
+  if (!e || !['done', 'failed', 'parked'].includes(e.status)) return;
+  if (e.status === 'parked') {
+    const asked = readQa(e).at(-1) ?? {};
+    const title = e.title || `${e.source} event ${e.id}`;
+    return addNotice(store, 'event-parked', {
+      summary: `"${title}" (${e.agent}) is waiting for your answer: ${asked.question}`,
+      agent: e.agent, title, reason: null, question: asked.question, options: asked.options ?? [],
+      event: { id: e.id, status: e.status, source: e.source, timer_id: e.timer_id, tries: e.attempts - e.asks, prompt: e.prompt },
+    }, now);
+  }
   const attempts = store.all('SELECT attempt, run_id, outcome, reason, said_by, at FROM attempts WHERE event_id = ? ORDER BY attempt', eventId)
     .map((a) => ({ ...a }));
   const last = attempts.at(-1);
@@ -316,10 +354,10 @@ export function noticeForEvent(store, eventId, now = Date.now()) {
   const reason = e.status === 'failed' ? last?.reason || last?.outcome || 'no reason recorded' : null;
   addNotice(store, e.status === 'failed' ? 'event-failed' : 'event-done', {
     summary: e.status === 'failed'
-      ? `Gave up on "${title}" (${e.agent}) after ${e.attempts} ${e.attempts === 1 ? 'try' : 'tries'}: ${reason}`
+      ? `Gave up on "${title}" (${e.agent}) after ${e.attempts - e.asks} ${e.attempts - e.asks === 1 ? 'try' : 'tries'}: ${reason}`
       : `Done: "${title}" (${e.agent})`,
     agent: e.agent, title, reason,
-    event: { id: e.id, status: e.status, source: e.source, timer_id: e.timer_id, tries: e.attempts, prompt: e.prompt },
+    event: { id: e.id, status: e.status, source: e.source, timer_id: e.timer_id, tries: e.attempts - e.asks, prompt: e.prompt },
     attempts,
   }, now);
 }
