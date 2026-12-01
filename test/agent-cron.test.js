@@ -864,4 +864,11 @@ test('library: a host program takes its due events itself, once, with no command
   const cleaned = lib.cleanFinished(store, { before: due + 5000 });
   assert.deepEqual([cleaned.events, cleaned.timers], [2, 2]);
   assert.throws(() => lib.checkZone('Mars/Olympus'), /unknown time zone/);
+
+  // A note one process leaves is read by the other.
+  assert.equal(second.getMeta('host_beat'), null);
+  store.setMeta('host_beat', 123);
+  assert.equal(second.getMeta('host_beat'), '123');
+  store.setMeta('host_beat', null);
+  assert.equal(second.getMeta('host_beat'), null);
 });

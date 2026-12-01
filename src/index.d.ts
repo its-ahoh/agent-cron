@@ -5,6 +5,9 @@ export interface Store {
   readonly dir: string;
   /** Run `fn` holding the write lock. Everything inside commits together or not at all. */
   tx<T>(fn: () => T): T;
+  /** A small key-value space for the program's own notes (for example a heartbeat). Null when unset. */
+  getMeta(key: string): string | null;
+  setMeta(key: string, value: string | number | null): void;
   close(): void;
 }
 

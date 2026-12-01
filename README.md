@@ -278,6 +278,7 @@ setInterval(async () => {
 - `e.due_at` is when a timer event was meant to fire. A program that was not running at that time gets the event late, once, and can drop it.
 - Group changes with `store.tx(() => { ... })` so two processes cannot both add the same timer.
 - `cleanFinished(store, { before })` deletes old finished rows. Call it now and then.
+- `store.setMeta(key, value)` and `store.getMeta(key)` hold small notes of the program's own, such as a heartbeat that tells its processes which of them is alive. Pick keys that start with the program's name.
 - `require('agent-cron')` works too (Node 22.13 or later). Types are included.
 
 ## Tests

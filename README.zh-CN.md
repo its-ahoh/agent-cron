@@ -276,6 +276,7 @@ setInterval(async () => {
 - `e.due_at` 是闹钟本来该响的时间。到点时程序没开，这封信会晚到一次，程序可以选择丢掉。
 - 用 `store.tx(() => { ... })` 把几步改动包在一起，两个进程就不会加出两个一样的闹钟。
 - `cleanFinished(store, { before })` 删掉旧的已完成记录。隔一阵调一次。
+- `store.setMeta(key, value)` 和 `store.getMeta(key)` 存程序自己的小记录，比如心跳，让它的几个进程知道谁还活着。key 用程序名开头。
 - `require('agent-cron')` 也行（Node 22.13 及以上）。自带类型。
 
 ## 测试
