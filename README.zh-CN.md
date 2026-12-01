@@ -248,6 +248,37 @@ agent 没报就出事的，服务会自己写原因（崩了、超时、退出�
 - 闹钟最多会晚一分钟：服务一分钟查一次。
 - 全部命令：`agent-cron help`。
 
+## 当库用
+
+一个程序可以把闹钟存在 agent-cron 里，活自己干，不用后台服务，也不用命令。
+它要有自己的数据目录，还要有一行 agent 来拥有这些闹钟。
+
+```js
+import { openStore, connectAgent, addTimer, cancelTimer, listTimers, nextCron, fireDueTimers, takeEvents } from 'agent-cron';
+
+const store = openStore('/path/to/my-app/agent-cron');
+connectAgent(store, { name: 'my-app', command: 'true' });   // 这条命令永远不会跑
+
+const spec = '0 9 * * 1-5';
+addTimer(store, { agent: 'my-app', name: 'report', prompt: 'report', kind: 'cron', spec, tz: 'Asia/Shanghai',
+  nextDueAt: nextCron(spec, Date.now(), 'Asia/Shanghai') });
+
+setInterval(async () => {
+  await fireDueTimers(store);                        // 到点的闹钟往信箱放信
+  for (const e of takeEvents(store, 'my-app')) {     // 每封信只交出去一次
+    console.log('到点：', e.title, new Date(e.due_at));
+  }
+}, 30_000);
+```
+
+- `takeEvents` 交出去的信会直接关掉。之后的活归程序自己管：不重试，也不记 run。
+- 几个进程可以共用一个目录。每封信还是只会交给其中一个。
+- `e.due_at` 是闹钟本来该响的时间。到点时程序没开，这封信会晚到一次，程序可以选择丢掉。
+- 用 `store.tx(() => { ... })` 把几步改动包在一起，两个进程就不会加出两个一样的闹钟。
+- `cleanFinished(store, { before })` 删掉旧的已完成记录。隔一阵调一次。
+- `store.setMeta(key, value)` 和 `store.getMeta(key)` 存程序自己的小记录，比如心跳，让它的几个进程知道谁还活着。key 用程序名开头。
+- `require('agent-cron')` 也行（Node 22.13 及以上）。自带类型。
+
 ## 测试
 
 ```sh

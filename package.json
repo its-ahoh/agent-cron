@@ -1,10 +1,50 @@
 {
   "name": "agent-cron",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Always-on wake-up service shared by AI agents: timers + event inbox + a scheduler that checks every minute.",
+  "keywords": [
+    "agent",
+    "ai",
+    "cron",
+    "scheduler",
+    "timer",
+    "claude",
+    "codex"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/its-ahoh/agent-cron.git"
+  },
+  "homepage": "https://github.com/its-ahoh/agent-cron#readme",
+  "bugs": {
+    "url": "https://github.com/its-ahoh/agent-cron/issues"
+  },
   "type": "module",
-  "bin": { "agent-cron": "bin/agent-cron.js" },
-  "engines": { "node": ">=22.13" },
-  "scripts": { "test": "node --test" },
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skill",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "bin": {
+    "agent-cron": "bin/agent-cron.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
   "license": "MIT"
 }

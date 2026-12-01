@@ -239,6 +239,18 @@ export function addTimer(store, t, now = Date.now()) {
   return store.get('SELECT * FROM timers WHERE id = ?', lastInsertRowid);
 }
 
+// Timers of one agent, oldest first. By default only the ones that can still fire.
+export function listTimers(store, { agent = null, all = false } = {}) {
+  return store.all(
+    `SELECT * FROM timers WHERE (? OR status IN ('active','paused')) AND (? IS NULL OR agent = ?) ORDER BY id`,
+    all ? 1 : 0, agent, agent);
+}
+
+// Stop a timer for good. True when it was active or paused; false when it was already finished or unknown.
+export function cancelTimer(store, id) {
+  return store.run(`UPDATE timers SET status = 'cancelled' WHERE id = ? AND status IN ('active','paused')`, id).changes > 0;
+}
+
 // Append to the inbox. Returns null when the same (agent, source, sourceId) is already there.
 export function pushEvent(store, e, now = Date.now()) {
   const { changes, lastInsertRowid } = store.run(

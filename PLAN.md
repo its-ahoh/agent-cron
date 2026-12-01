@@ -143,9 +143,10 @@ Not built:
 
 ## 8. Status (2026-11-23)
 
-- Code is in this folder: `src/{store,schedule,engine,cli}.js`, `bin/`, `skill/`, `test/`. All 34 tests pass.
+- Code is in this folder: `src/{store,schedule,engine,cli}.js`, `bin/`, `skill/`, `test/`. All 35 tests pass.
 - Installed on the author's Mac: the `agent-cron` command, the launchd service `com.agent-cron.daemon`, the skill at `~/.claude/skills/agent-cron`, data in `~/.agent-cron`.
 - One agent is connected: `claude`, working in `~/.agent-cron/work`, allowed only reporting, the ledger and followup.
 - Tried with real `claude -p`: wake-ups, the gate, batching, dedupe, retry on failure, `--no-retry`, pause and resume, per-event reporting, followup, reading back failure reasons, a hook firing on a given-up event.
 - Added 2026-11-29: `--json` output, `--tz` for cron and clock times, parked events (`event ask`, `answer`, the `event-parked` hook). Parked events were tried once with real `claude -p` in a throwaway data folder: it asked, the hook ran, and after the answer a second run finished the event with one try used. `--tz` and the database upgrade were tested with a fake agent only.
+- Added 2026-11-30: a library entry (`src/index.js`, with types) for a program that keeps its timers here and does the work itself: `takeEvents`, `listTimers`, `cancelTimer`, `cleanFinished`. Tested in the unit tests only.
 - Not tried on the real machine: a run killed halfway (tested with a fake agent only); behaviour after allowing file edits and other permissions.

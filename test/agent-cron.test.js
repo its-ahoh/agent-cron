@@ -826,3 +826,49 @@ test('only the run working on an event can park it, and a failure after the answ
   await tick(store, { wait: true });
   assert.equal(store.get('SELECT status FROM events WHERE id = 1').status, 'failed', 'no-retry: one real try, it failed, so give up');
 });
+
+// ---- Library use: a host program keeps timers here and does the work itself. ----
+
+test('library: a host program takes its due events itself, once, with no command started', async (t) => {
+  const lib = await import('agent-cron');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cron-lib-'));
+  const store = lib.openStore(dir);
+  const second = lib.openStore(dir); // another process of the same host program
+  t.after(() => { store.close(); second.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  lib.connectAgent(store, { name: 'host', command: 'exit 1' }); // never run: the host takes events itself
+
+  const now = Date.UTC(2026, 10, 23, 0, 0);
+  const spec = '0 9 * * *';
+  const timer = lib.addTimer(store, { agent: 'host', name: 'job:a', prompt: 'a', kind: 'cron', spec, tz: 'Asia/Shanghai', nextDueAt: lib.nextCron(spec, now, 'Asia/Shanghai') }, now);
+  const once = lib.addTimer(store, { agent: 'host', name: 'expire:a', prompt: 'a', kind: 'once', nextDueAt: now + MIN }, now);
+  assert.deepEqual(lib.listTimers(store, { agent: 'host' }).map((x) => x.name), ['job:a', 'expire:a']);
+
+  assert.equal((await lib.fireDueTimers(store, now)).fired, 0);
+  assert.deepEqual(lib.takeEvents(store, 'host', now), []);
+
+  const due = timer.next_due_at;
+  assert.equal((await lib.fireDueTimers(store, due + 5000)).fired, 2);
+  const taken = lib.takeEvents(store, 'host', due + 5000);
+  assert.deepEqual(taken.map((e) => [e.title, e.timer_id, e.due_at]), [['expire:a', once.id, now + MIN], ['job:a', timer.id, due]], 'oldest due first');
+  assert.deepEqual(lib.takeEvents(second, 'host', due + 5000), [], 'a second taker gets nothing');
+  assert.equal(store.get('SELECT COUNT(*) n FROM runs').n, 0, 'no run was started');
+  assert.deepEqual(store.all('SELECT status, attempts FROM events').map((e) => [e.status, e.attempts]), [['done', 1], ['done', 1]]);
+
+  // The repeating timer moved on a day; the one-off is finished.
+  assert.deepEqual(lib.listTimers(store, { agent: 'host' }).map((x) => [x.name, x.next_due_at]), [['job:a', due + 24 * 60 * MIN]]);
+  assert.equal(lib.cancelTimer(store, timer.id), true);
+  assert.equal(lib.cancelTimer(store, timer.id), false, 'already cancelled');
+  assert.deepEqual(lib.listTimers(store, { agent: 'host' }), []);
+  assert.equal((await lib.fireDueTimers(store, due + 48 * 60 * MIN)).fired, 0, 'a cancelled timer never fires');
+
+  const cleaned = lib.cleanFinished(store, { before: due + 5000 });
+  assert.deepEqual([cleaned.events, cleaned.timers], [2, 2]);
+  assert.throws(() => lib.checkZone('Mars/Olympus'), /unknown time zone/);
+
+  // A note one process leaves is read by the other.
+  assert.equal(second.getMeta('host_beat'), null);
+  store.setMeta('host_beat', 123);
+  assert.equal(second.getMeta('host_beat'), '123');
+  store.setMeta('host_beat', null);
+  assert.equal(second.getMeta('host_beat'), null);
+});

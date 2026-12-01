@@ -6,8 +6,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { openStore, connectAgent, addTimer, pushEvent, beginAction, finishAction, addFollowup, readQa, HOOK_KINDS } from './store.js';
-import { tick, alive, reportEvent, askEvent, answerEvent, runHook } from './engine.js';
+import { openStore, connectAgent, addTimer, listTimers, pushEvent, beginAction, finishAction, addFollowup, readQa, HOOK_KINDS } from './store.js';
+import { tick, alive, reportEvent, askEvent, answerEvent, runHook, cleanFinished } from './engine.js';
 import { parseDuration, parseAt, parseCron, nextCron, checkZone, describeSchedule, formatTime } from './schedule.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -278,9 +278,7 @@ const commands = {
 
   list(store, argv) {
     const { values: v } = parse(argv, { all: flag, agent: str });
-    const rows = store.all(
-      `SELECT * FROM timers WHERE (? OR status IN ('active','paused')) AND (? IS NULL OR agent = ?) ORDER BY id`,
-      v.all ? 1 : 0, v.agent ?? null, v.agent ?? null);
+    const rows = listTimers(store, { agent: v.agent ?? null, all: v.all });
     table(rows, [
       ['ID', (t) => t.id], ['AGENT', (t) => t.agent], ['STATUS', (t) => t.status],
       ['WHEN', describeSchedule], ['NEXT', (t) => (t.status === 'active' ? formatTime(t.next_due_at) : '-')],
@@ -607,22 +605,7 @@ const commands = {
   clean(store, argv) {
     const { values: v } = parse(argv, { older: str, failed: flag });
     const before = Date.now() - (v.older ? parseDuration(v.older) : 0);
-    const statuses = v.failed ? `'done','failed'` : `'done'`;
-    let runIds = [];
-    const n = store.tx(() => {
-      const events = store.run(`DELETE FROM events WHERE status IN (${statuses}) AND updated_at <= ?`, before).changes;
-      const timers = store.run(
-        `DELETE FROM timers WHERE status IN ('done','expired','cancelled') AND COALESCE(last_checked_at, created_at) <= ?
-           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.timer_id = timers.id)`, before).changes;
-      // Keep any run that an event still on record went through, so its log can still be read.
-      runIds = store.all(
-        `SELECT id FROM runs WHERE status != 'running' AND COALESCE(ended_at, started_at) <= ?
-           AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id = runs.id)
-           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = runs.id)`, before).map((r) => r.id);
-      for (const id of runIds) store.run('DELETE FROM runs WHERE id = ?', id);
-      const history = store.run('DELETE FROM activity WHERE at <= ?', before).changes;
-      return { events, timers, runs: runIds.length, history };
-    });
+    const { runIds, ...n } = cleanFinished(store, { before, failed: v.failed });
     removeRunFiles(store, runIds);
     console.log(`Cleaned: ${n.events} event(s), ${n.timers} timer(s), ${n.runs} run(s), ${n.history} history line(s).`);
     const kept = store.get(`SELECT COUNT(*) n FROM events WHERE status = 'failed'`).n;

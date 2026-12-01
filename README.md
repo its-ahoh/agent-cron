@@ -250,6 +250,37 @@ Errors still go to stderr as text, with exit code 1.
 - A timer can be up to one minute late, because the service checks once a minute.
 - All commands: `agent-cron help`.
 
+## Use it as a library
+
+A program can keep its timers in agent-cron and do the work itself, with no service and no command.
+It needs its own data folder, and one agent row to own the timers.
+
+```js
+import { openStore, connectAgent, addTimer, cancelTimer, listTimers, nextCron, fireDueTimers, takeEvents } from 'agent-cron';
+
+const store = openStore('/path/to/my-app/agent-cron');
+connectAgent(store, { name: 'my-app', command: 'true' });   // the command is never run
+
+const spec = '0 9 * * 1-5';
+addTimer(store, { agent: 'my-app', name: 'report', prompt: 'report', kind: 'cron', spec, tz: 'Asia/Shanghai',
+  nextDueAt: nextCron(spec, Date.now(), 'Asia/Shanghai') });
+
+setInterval(async () => {
+  await fireDueTimers(store);                        // due timers go into the inbox
+  for (const e of takeEvents(store, 'my-app')) {     // each event is handed out once
+    console.log('due:', e.title, new Date(e.due_at));
+  }
+}, 30_000);
+```
+
+- `takeEvents` closes the events it returns. From there the work is the program's own: no retry, no run record.
+- Several processes can share one folder. Each event still goes to only one of them.
+- `e.due_at` is when a timer event was meant to fire. A program that was not running at that time gets the event late, once, and can drop it.
+- Group changes with `store.tx(() => { ... })` so two processes cannot both add the same timer.
+- `cleanFinished(store, { before })` deletes old finished rows. Call it now and then.
+- `store.setMeta(key, value)` and `store.getMeta(key)` hold small notes of the program's own, such as a heartbeat that tells its processes which of them is alive. Pick keys that start with the program's name.
+- `require('agent-cron')` works too (Node 22.13 or later). Types are included.
+
 ## Tests
 
 ```sh
